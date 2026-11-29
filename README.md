@@ -4,7 +4,7 @@ Connect your coding agent directly to Roblox Studio. It can edit places, run Lua
 in live server and client contexts, start and stop playtests, and collect logs,
 screenshots, memory reports, and profiler captures from each peer.
 
-[![NPM Version](https://img.shields.io/npm/v/@chrrxs/robloxstudio-mcp)](https://www.npmjs.com/package/@chrrxs/robloxstudio-mcp)
+[![NPM Version](https://img.shields.io/npm/v/@envnyx/robloxstudio-mcp)](https://www.npmjs.com/package/@envnyx/robloxstudio-mcp)
 
 ## What it can do
 
