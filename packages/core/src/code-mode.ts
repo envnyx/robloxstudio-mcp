@@ -198,7 +198,9 @@ export async function runCode(
   const abort = new AbortController();
   const pending = new Set<QuickJSDeferredPromise>();
   const timers = new Set<NodeJS.Timeout>();
-  const deadline = Date.now() + timeoutMs;
+  // The time limit covers the caller's code, not loading the sandbox, which can
+  // be slow the first time a process compiles the WebAssembly module.
+  let deadline = Number.POSITIVE_INFINITY;
   let sliceStart = Date.now();
   let interruptReason: string | undefined;
   let closed = false;
@@ -312,6 +314,7 @@ export async function runCode(
     setup.value.dispose();
 
     const source = /^\s*async\b/.test(code) ? `(${code})()` : `(async () => {\n${code}\n})()`;
+    deadline = Date.now() + timeoutMs;
     sliceStart = Date.now();
     const evaluated = context.evalCode(source, 'code-mode.js');
     if (evaluated.error) {

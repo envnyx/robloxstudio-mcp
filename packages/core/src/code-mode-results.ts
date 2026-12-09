@@ -1,5 +1,5 @@
 // Result shapes that `studio.<tool>()` resolves to in Code Mode, for the
-// script, upload and Creator Store search tools. `search` renders them into
+// script, upload, Creator Store search and testing tools. `search` renders them into
 // the TypeScript signatures it returns, so the model can read result fields
 // without guessing. They are hints only: nothing validates a result against
 // them, and a failed call throws instead of resolving.
@@ -8,6 +8,11 @@
 // studio-plugin/src/modules/ScriptSearch.ts and ScriptReplace.ts, and the
 // server projections in packages/core/src/tools/index.ts (getScriptSource,
 // searchAssets, getAssetDetails, uploadAsset) and opencloud-client.ts.
+// Testing tools: studio-plugin/src/modules/LuauExec.ts,
+// handlers/EvalRuntimeHandlers.ts, handlers/InputHandlers.ts and
+// RuntimeLogBuffer.ts, and in tools/index.ts executeLuau, _evalRuntime,
+// soloPlaytest, multiplayerPlaytest, getRuntimeLogs, getRequestStatus and
+// _toolJobPending.
 
 type Schema = Record<string, unknown>;
 
@@ -69,6 +74,69 @@ const creatorStoreAsset = obj({
   voting: obj({ upVotes: num(), downVotes: num(), voteCount: num(), upVotePercent: num() }, []),
   creatorStoreProduct: obj({ purchasable: bool() }, []),
 }, []);
+
+// A Luau value as Studio returns it: tables as JSON text, anything else through tostring.
+const luauValue = (what: string): Schema => str(`${what}. Tables come back as JSON text (JSON.parse it), other values as tostring text`);
+
+const printOutput = list(str('One print or warn line; warn lines start with "[warn] "'));
+
+const roles = list(str('Connected role, such as edit, server or client-1'));
+
+// Calls that outlast the response budget answer with this instead of a result.
+const pending = obj({
+  requestId: str('Pass as request_id to get_request_status to collect the result'),
+  state: constant('pending'),
+  outcome: constant('pending'),
+  tool: str(),
+  action: str(),
+  elapsedMs: num(),
+  joinedRunningCall: constant(true),
+  next: str(),
+}, ['requestId', 'state', 'outcome', 'tool', 'action', 'elapsedMs', 'next']);
+
+const evalRuntime: Schema = {
+  anyOf: [
+    obj({
+      bridge: constant('ok'),
+      ok: constant(true),
+      result: luauValue('What the code returned; absent when it returned nothing'),
+      output: printOutput,
+    }, ['bridge', 'ok']),
+    obj({
+      code_result: luauValue('With code and wait_until: what code returned'),
+      code_output: printOutput,
+      satisfied: constant(true),
+      value: luauValue('The truthy value wait_until reached'),
+      polls: num(),
+      elapsed_ms: num(),
+    }, ['satisfied', 'value', 'polls', 'elapsed_ms']),
+    pending,
+  ],
+};
+
+const logEntry = obj({
+  ts: num('Wall-clock seconds, comparable across peers'),
+  level: { enum: ['OUT', 'WARN', 'ERR', 'INFO'] },
+  message: str(),
+  data: { type: 'object', additionalProperties: true },
+}, ['ts', 'level', 'message']);
+
+const peerError = obj({ peerId: str(), role: str(), error: str() });
+
+const instanceLogs = obj({
+  instanceId: str(),
+  entries: list(logEntry),
+  totalDropped: num('Entries the ring buffer dropped before they were read'),
+  nextCursor: str('Pass as cursor on the next read to get only newer entries'),
+  peerErrors: list(peerError),
+}, ['instanceId', 'entries', 'totalDropped', 'nextCursor']);
+
+const inputResult = (fields: Record<string, Schema>, required: string[]): Schema => obj({
+  success: constant(true),
+  ...fields,
+  deliveryConfirmed: constant(false),
+  warning: str('Set when the window stopped rendering, so the input may have been dropped'),
+}, ['success', ...required]);
 
 export const CODE_MODE_RESULT_SCHEMAS: Readonly<Record<string, Schema>> = {
   get_script_source: obj({
@@ -153,4 +221,110 @@ export const CODE_MODE_RESULT_SCHEMAS: Readonly<Record<string, Schema>> = {
     results: list(obj({ assetId: num(), name: str(), description: str(), duration: num('Audio only, seconds') }, ['assetId', 'name', 'description'])),
   }, ['assetType', 'query', 'totalResults', 'results']),
   get_asset_details: creatorStoreAsset,
+  execute_luau: obj({
+    success: constant(true),
+    returnValue: luauValue('What the code returned; absent when it returned nothing'),
+    output: printOutput,
+    message: str(),
+  }, ['success', 'output', 'message']),
+  eval_server_runtime: evalRuntime,
+  eval_client_runtime: evalRuntime,
+  solo_playtest: {
+    anyOf: [
+      obj({ success: constant(true), action: constant('status'), running: bool(), roles }),
+      obj({
+        success: constant(true),
+        action: constant('start'),
+        mode: { enum: ['play', 'run'] },
+        message: str(),
+        roles,
+        targets: { description: 'Runtime peers that answered' },
+        elapsedMs: num(),
+      }, ['success', 'action', 'mode', 'message']),
+      obj({ success: constant(true), action: constant('stop'), message: str() }),
+      pending,
+    ],
+  },
+  multiplayer_playtest: {
+    anyOf: [
+      obj({
+        success: constant(true),
+        action: constant('status'),
+        phase: str(),
+        multiplayerGroupId: str('Pass as multiplayer_group_id to get_runtime_logs'),
+        roles,
+        playerCount: num(),
+        unresponsiveClients: list(str()),
+        hint: str(),
+        testWindows: num(),
+        unansweredTestWindows: num(),
+        testWindowHint: str(),
+      }, ['success', 'action', 'roles']),
+      obj({
+        success: constant(true),
+        action: { enum: ['start', 'add_players', 'leave_client', 'end'] },
+        message: str(),
+        multiplayerGroupId: str(),
+        roles,
+        targets: { description: 'start only: runtime peers that answered' },
+        playerCount: num(),
+        elapsedMs: num(),
+        teardownConfirmed: bool('end only'),
+        closedTestWindows: num('end only'),
+        remainingTestWindows: num('end only'),
+      }, ['success', 'action', 'message']),
+      pending,
+    ],
+  },
+  get_runtime_logs: {
+    anyOf: [
+      instanceLogs,
+      obj({
+        multiplayerGroupId: str(),
+        instances: list(obj({
+          instanceId: str(),
+          entries: list(logEntry),
+          totalDropped: num(),
+          nextCursor: str(),
+          peerErrors: list(peerError),
+          error: str('Set when no peer of this Instance could be read'),
+        }, ['instanceId', 'nextCursor'])),
+        nextCursorByInstance: { type: 'object', additionalProperties: { type: 'string' }, description: 'Pass as cursor_by_instance on the next read' },
+      }),
+    ],
+  },
+  get_request_status: {
+    anyOf: [
+      pending,
+      obj({
+        requestId: str(),
+        state: constant('settled'),
+        outcome: constant('result'),
+        tool: str(),
+        action: str(),
+        elapsedMs: num(),
+        result: { description: 'What the original tool call would have returned' },
+      }),
+      obj({
+        requestId: str(),
+        state: { enum: ['pending', 'timed_out', 'aborted', 'disconnected', 'settled', 'unknown'] },
+        outcome: { enum: ['pending', 'not_executed', 'unknown', 'success', 'error'] },
+        stage: str(),
+        response: { description: 'The Studio response, once settled' },
+        message: str(),
+      }, ['requestId', 'state', 'outcome']),
+    ],
+  },
+  simulate_mouse_input: inputResult({
+    action: { enum: ['click', 'mouseDown', 'mouseUp', 'move', 'scroll'] },
+    x: num(),
+    y: num(),
+    wheel: num(),
+  }, ['action', 'x', 'y']),
+  simulate_keyboard_input: {
+    anyOf: [
+      obj({ success: constant(true), text: str() }),
+      inputResult({ keyCode: str(), action: { enum: ['press', 'release', 'tap'] } }, ['keyCode', 'action']),
+    ],
+  },
 };

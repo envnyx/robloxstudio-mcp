@@ -155,8 +155,12 @@ Cloudflare's [Code Mode](https://blog.cloudflare.com/code-mode/) and its
   Several exact tool names separated by spaces return exactly those signatures in one call.
   The script tools (`get_script_source`, `set_script_source`, `edit_script_lines`,
   `insert_script_lines`, `delete_script_lines`, `grep_scripts`,
-  `find_and_replace_in_scripts`), `upload_asset`, `search_assets` and
-  `get_asset_details` also declare the shape of their results; other tools return `any`.
+  `find_and_replace_in_scripts`), `upload_asset`, `search_assets`,
+  `get_asset_details` and the testing tools (`execute_luau`, `eval_server_runtime`,
+  `eval_client_runtime`, `solo_playtest`, `multiplayer_playtest`, `get_runtime_logs`,
+  `get_request_status`, `simulate_mouse_input`, `simulate_keyboard_input`) also declare
+  the shape of their results; other tools return `any`. A call that outlasts the
+  response budget resolves to a pending `requestId` for `get_request_status`.
 - `execute`: JavaScript that calls `studio.<tool_name>(input)`, chains calls and
   returns only what the model needs. Inputs are checked against each tool's schema.
   Independent calls in a `Promise.all` run in parallel (up to 16 at once; the rest
