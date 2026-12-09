@@ -141,7 +141,7 @@ describe('code mode', () => {
     expect(found.match(/\): Promise</g)).toHaveLength(3);
   });
 
-  test('script, upload and Creator Store search tools declare their result shapes', () => {
+  test('script, upload, Creator Store search and testing tools declare their result shapes', () => {
     const catalog = TOOL_DEFINITIONS.map(publicToolDefinition);
     const names = new Set(catalog.map((tool) => tool.name));
     for (const name of Object.keys(CODE_MODE_RESULT_SCHEMAS)) {
@@ -151,9 +151,16 @@ describe('code mode', () => {
       expect(declaration).not.toContain('Promise<any>');
     }
     expect(Object.keys(CODE_MODE_RESULT_SCHEMAS).sort()).toEqual([
-      'delete_script_lines', 'edit_script_lines', 'find_and_replace_in_scripts', 'get_asset_details', 'get_script_source',
-      'grep_scripts', 'insert_script_lines', 'search_assets', 'set_script_source', 'upload_asset',
+      'delete_script_lines', 'edit_script_lines', 'eval_client_runtime', 'eval_server_runtime', 'execute_luau',
+      'find_and_replace_in_scripts', 'get_asset_details', 'get_request_status', 'get_runtime_logs', 'get_script_source',
+      'grep_scripts', 'insert_script_lines', 'multiplayer_playtest', 'search_assets', 'set_script_source',
+      'simulate_keyboard_input', 'simulate_mouse_input', 'solo_playtest', 'upload_asset',
     ]);
+    // Calls that outlast the response budget resolve to a pending ticket, not a result.
+    const evalDeclaration = searchTools(catalog, 'eval_server_runtime');
+    expect(evalDeclaration).toContain('ok: true;');
+    expect(evalDeclaration).toContain('state: "pending";');
+    expect(searchTools(catalog, 'get_runtime_logs')).toContain('level: "OUT" | "WARN" | "ERR" | "INFO";');
     expect(searchTools(catalog, 'get_script_source')).toMatch(/revision\?: string;[\s\S]*source: string;\n\}>;/);
     expect(searchTools(catalog, 'get_place_info')).toContain('Promise<any>');
   });
