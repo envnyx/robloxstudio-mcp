@@ -10,7 +10,7 @@
 // searchAssets, getAssetDetails, uploadAsset) and opencloud-client.ts.
 // Testing tools: studio-plugin/src/modules/LuauExec.ts,
 // handlers/EvalRuntimeHandlers.ts, handlers/InputHandlers.ts and
-// RuntimeLogBuffer.ts, and in tools/index.ts executeLuau, _evalRuntime,
+// RuntimeLogBuffer.ts, character-navigation.ts, and in tools/index.ts executeLuau, _evalRuntime,
 // soloPlaytest, multiplayerPlaytest, getRuntimeLogs, getRequestStatus and
 // _toolJobPending.
 
@@ -325,6 +325,28 @@ export const CODE_MODE_RESULT_SCHEMAS: Readonly<Record<string, Schema>> = {
     anyOf: [
       obj({ success: constant(true), text: str() }),
       inputResult({ keyCode: str(), action: { enum: ['press', 'release', 'tap'] } }, ['keyCode', 'action']),
+    ],
+  },
+  character_navigation: {
+    anyOf: [
+      obj({
+        success: constant(true),
+        reached: bool('True when the character ended within tolerance of the goal, measured flat'),
+        reason: { enum: ['arrived', 'timeout', 'stuck', 'died'] },
+        target: str('Full name of the instance walked to; absent for a position'),
+        goal: list(num('[x, y, z]')),
+        start: list(num('[x, y, z]')),
+        final: list(num('[x, y, z]')),
+        horizontal_distance: num('Flat studs left to the goal'),
+        vertical_offset: num('Final Y minus goal Y'),
+        path_status: str('Success, a PathStatus name, skipped, or error: ...'),
+        straight_line: bool('True when no path was used'),
+        waypoints: num(),
+        walk_speed: num('WalkSpeed after the walk'),
+        speed_used: num(),
+        elapsed_s: num(),
+      }, ['success', 'reached', 'reason', 'goal', 'start', 'final', 'horizontal_distance', 'path_status', 'elapsed_s']),
+      obj({ success: constant(false), error: str(), bridge: str() }, ['success', 'error']),
     ],
   },
 };

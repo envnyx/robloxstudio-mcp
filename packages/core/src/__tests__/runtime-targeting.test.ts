@@ -210,6 +210,7 @@ describe('explicit runtime viewport targeting', () => {
       export_rbxm: (t, id, target) => t.exportRbxm(['game.Workspace'], '/tmp/rsmcp-unused.rbxm', target, id),
       simulate_mouse_input: (t, id, target) => t.simulateMouseInput('click', 1, 1, undefined, undefined, target, id),
       simulate_keyboard_input: (t, id, target) => t.simulateKeyboardInput('Space', 'press', undefined, undefined, target, id),
+      character_navigation: (t, id, target) => t.characterNavigation({ position: [0, 3, 0] }, target, id),
     };
     const peersFor = (request: jest.SpyInstance) => [...new Set(request.mock.calls.map((call) => call[2]))];
 
@@ -230,6 +231,7 @@ describe('explicit runtime viewport targeting', () => {
       export_rbxm: ['edit', 'server'],
       simulate_mouse_input: ['client-2', 'client-1'],
       simulate_keyboard_input: ['client-2', 'client-1'],
+      character_navigation: ['client-2', 'client-1'],
     };
 
     test.each(Object.keys(tools))('%s defaults to the named Peer', async (name) => {

@@ -30,6 +30,7 @@ import { findBuiltInStudioSkill, loadBuiltInStudioSkills } from '../studio-skill
 import { runManageExperience } from './experience.js';
 import { runManageMonetization } from './monetization.js';
 import { describePlaytestStartFailure } from './playtest-start-errors.js';
+import { buildCharacterNavigation, type CharacterNavigationOptions } from '../character-navigation.js';
 import { SCRIPT_CLASS_FILTERS } from './definitions.js';
 import { rgbaToJpeg } from '../jpeg-encoder.js';
 import { rgbaToPng } from '../png-encoder.js';
@@ -635,6 +636,9 @@ const WAIT_COMPILE_ERROR = /:\d+: (Expected|Incomplete statement|Malformed|Unfin
 const EVAL_SETUP_ERROR = /^(ModuleScript Source set failed|Eval bridge returned invalid result)/;
 const PLAYTEST_NOT_RUNNING_ERROR = 'eval_*_runtime requires a running playtest.';
 const WAIT_YIELD_ERROR = 'wait_until must not yield';
+// Extra request time beyond character_navigation's own deadline: path
+// computation plus the bridge round trip.
+const CHARACTER_NAVIGATION_REQUEST_SLACK_MS = 15_000;
 
 export type WaitProbeForm = 'expression' | 'block';
 
@@ -6600,6 +6604,40 @@ export class RobloxStudioTools {
         text: JSON.stringify(response)
       }]
     };
+  }
+
+  async characterNavigation(options: CharacterNavigationOptions, target?: string, instance_id?: string) {
+    if (target && !target.startsWith('client-')) {
+      throw new Error(`character_navigation requires target=client-N (got: ${target})`);
+    }
+    // Validate and build before routing, so bad input fails without a Studio round trip.
+    const plan = buildCharacterNavigation(options);
+    // Pathfinding and the walk both run inside the one eval, so the request
+    // must outlive the walk's own deadline.
+    const timeoutMs = plan.timeoutS * 1000 + CHARACTER_NAVIGATION_REQUEST_SLACK_MS;
+    const response = await this._callSingle(
+      '/api/eval-runtime',
+      { code: plan.luau },
+      { requested: target, fallback: 'client-1', accepts: isClientRole },
+      instance_id,
+      timeoutMs,
+    );
+    if (response.ok !== true) {
+      return this._textResult({
+        success: false,
+        error: String(response.error ?? 'character_navigation failed'),
+        ...(response.bridge !== undefined ? { bridge: response.bridge } : {}),
+      });
+    }
+    let result: unknown = response.result;
+    if (typeof result === 'string') {
+      try {
+        result = JSON.parse(result);
+      } catch {
+        // formatReturnValue fell back to tostring; pass the text through.
+      }
+    }
+    return this._textResult({ success: true, ...(result && typeof result === 'object' ? result as Record<string, unknown> : { result }) });
   }
 
   async findAndReplaceInScripts(
