@@ -1,4 +1,3 @@
-/// <reference path="./types/quickjs-wasmfile-release-sync.d.ts" />
 // QuickJS build used by Code Mode: the release, sync WebAssembly variant.
 // The package's own default export loads these two files with import(),
 // which Jest's CommonJS runtime cannot run; static imports work under both
