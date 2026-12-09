@@ -4,8 +4,13 @@
 // `studio.<tool>(input)` and returns only what matters. Design follows
 // Cloudflare's "Code Mode" (https://blog.cloudflare.com/code-mode/) and its
 // two-tool search/execute server (https://blog.cloudflare.com/code-mode-mcp/).
-import { types } from 'node:util';
-import vm from 'node:vm';
+import {
+  newQuickJSWASMModuleFromVariant,
+  type QuickJSDeferredPromise,
+  type QuickJSHandle,
+} from 'quickjs-emscripten-core';
+import { CODE_MODE_RESULT_SCHEMAS } from './code-mode-results.js';
+import { quickJSVariant } from './quickjs-variant.js';
 
 type JsonSchema = Record<string, unknown>;
 
@@ -18,7 +23,7 @@ export interface CodeModeTool {
 /** Most tool calls one `execute` runs at once; the plugin admits at most 128 active requests. */
 export const CODE_MODE_MAX_PARALLEL_CALLS = 16;
 
-export const CODE_MODE_INSTRUCTIONS = 'Code mode: Studio tools are not listed individually. Call search to get TypeScript signatures (several exact tool names separated by spaces return all of them in one call), then call execute with JavaScript that awaits studio.<tool_name>(input) and returns or console.logs only what you need. Batch: do a whole step in one execute. Chain dependent calls with await and run independent ones together with Promise.all (up to 16 run in parallel; Promise.allSettled keeps the other results when one fails). Tool names below are those studio methods.';
+export const CODE_MODE_INSTRUCTIONS = 'Code mode: Studio tools are not listed individually. Call search to get TypeScript signatures (several exact tool names separated by spaces return all of them in one call), then call execute with JavaScript that awaits studio.<tool_name>(input) and returns or console.logs only what you need. Batch: do a whole step in one execute. Chain dependent calls with await and run independent ones together with Promise.all (up to 16 run in parallel; Promise.allSettled keeps the other results when one fails). Use await sleep(ms) to wait, for example during a playtest. Tool names below are those studio methods.';
 
 export function codeModeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return /^(1|true|yes)$/i.test(env.ROBLOX_MCP_CODE_MODE ?? '');
@@ -66,7 +71,9 @@ export function schemaToTs(schema: unknown, indent = ''): string {
 }
 
 export function toolDeclaration(tool: CodeModeTool): string {
-  return `${docComment(tool.description, '')}${tool.name}(input: ${schemaToTs(tool.inputSchema)}): Promise<any>;`;
+  const resultSchema = CODE_MODE_RESULT_SCHEMAS[tool.name];
+  const result = resultSchema ? schemaToTs(resultSchema) : 'any';
+  return `${docComment(tool.description, '')}${tool.name}(input: ${schemaToTs(tool.inputSchema)}): Promise<${result}>;`;
 }
 
 /** Keyword search over tool names and descriptions; an empty query lists every tool. */
@@ -103,58 +110,250 @@ export interface CodeRunResult {
   logs: string[];
 }
 
-function formatLogValue(value: unknown): string {
-  if (typeof value === 'string') return value;
-  // isNativeError also matches errors created inside the vm context's realm.
-  if (types.isNativeError(value)) return `${value.name}: ${value.message}`;
+export interface RunCodeOptions {
+  /** Longest stretch the code may run without awaiting; defaults to CODE_MODE_MAX_SYNC_MS. */
+  maxSyncMs?: number;
+  /** Heap the sandbox may allocate; defaults to CODE_MODE_MEMORY_LIMIT_BYTES. */
+  memoryLimitBytes?: number;
+}
+
+/** Longest stretch code may run without awaiting, so a busy loop cannot stall the server. */
+export const CODE_MODE_MAX_SYNC_MS = 10_000;
+/** Heap one `execute` call may allocate inside the sandbox. */
+export const CODE_MODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+// QuickJS checks this limit itself; larger values let deep recursion overflow
+// the host's native stack first (measured: 512 KiB overflows, 256 KiB does not).
+const MAX_STACK_BYTES = 192 * 1024;
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return `${error.name}: ${error.message}`;
+  if (error && typeof error === 'object' && 'message' in error) {
+    const { name, message } = error as { name?: unknown; message?: unknown };
+    return `${typeof name === 'string' ? name : 'Error'}: ${String(message)}`;
+  }
+  if (typeof error === 'string') return error;
   try {
-    return JSON.stringify(value) ?? String(value);
+    return JSON.stringify(error) ?? String(error);
   } catch {
-    return String(value);
+    return String(error);
   }
 }
 
+// Runs inside the sandbox before the model's code. It captures the host
+// bridge functions, removes them from the global scope, and defines the
+// `studio`, `console`, `sleep` and `setTimeout` globals the model sees.
+function prelude(toolNames: ReadonlySet<string>): string {
+  return `(() => {
+  const hostCall = globalThis.__mcpCall, hostLog = globalThis.__mcpLog, hostSleep = globalThis.__mcpSleep;
+  delete globalThis.__mcpCall; delete globalThis.__mcpLog; delete globalThis.__mcpSleep;
+  const format = (value) => {
+    if (typeof value === 'string') return value;
+    if (value instanceof Error) return value.name + ': ' + value.message;
+    try { const text = JSON.stringify(value); return text === undefined ? String(value) : text; } catch { return String(value); }
+  };
+  const log = (...values) => { hostLog(values.map(format).join(' ')); };
+  const studio = Object.create(null);
+  for (const name of ${JSON.stringify([...toolNames])}) {
+    studio[name] = (input = {}) => hostCall(name, JSON.stringify(input) ?? 'null')
+      .then((text) => (text === undefined ? undefined : JSON.parse(text)));
+  }
+  const sleep = (ms) => hostSleep(Number(ms) || 0);
+  const cancelled = new Set();
+  let nextTimer = 1;
+  globalThis.studio = Object.freeze(studio);
+  globalThis.console = Object.freeze({ log, info: log, warn: log, error: log });
+  globalThis.sleep = sleep;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = nextTimer++;
+    sleep(ms).then(() => { if (!cancelled.delete(id) && typeof fn === 'function') fn(...args); });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { cancelled.add(id); };
+})();`;
+}
+
 /**
- * Runs model-written JavaScript with only `studio` and `console` in scope.
- * Accepts either a function body (`return await studio.x({})`) or an async
- * arrow/function expression, the shape Cloudflare's execute tool takes.
+ * Runs model-written JavaScript in a QuickJS (WebAssembly) sandbox with only
+ * `studio`, `console`, `sleep` and `setTimeout` in scope. Accepts either a
+ * function body (`return await studio.x({})`) or an async arrow/function
+ * expression, the shape Cloudflare's execute tool takes.
  *
- * shortcut: node:vm is not a security boundary (Node docs say so) and a
- * synchronous infinite loop after an `await` is not interrupted. Code mode is
- * opt-in for that reason; move to an isolate (isolated-vm, a worker with a
- * hard kill, or a Workers isolate) if untrusted clients ever get this tool.
+ * The sandbox has no access to Node, the file system, the network or the
+ * server's environment: tool calls cross the boundary as JSON strings. Each
+ * run gets its own WebAssembly instance (about 3 ms to create), so a run that
+ * fails badly cannot affect another. A run stops at `timeoutMs`, and any
+ * stretch without an `await` stops at `maxSyncMs`, so a busy loop cannot hold
+ * the server's event loop. When the run ends, `signal` is aborted so tool
+ * calls still in flight can stop.
  */
 export async function runCode(
   code: string,
-  call: (name: string, input: Record<string, unknown>) => Promise<unknown>,
+  call: (name: string, input: unknown, signal: AbortSignal) => Promise<unknown>,
   toolNames: ReadonlySet<string>,
   timeoutMs: number,
+  options: RunCodeOptions = {},
 ): Promise<CodeRunResult> {
+  const maxSyncMs = options.maxSyncMs ?? CODE_MODE_MAX_SYNC_MS;
   const logs: string[] = [];
-  const log = (...values: unknown[]) => { logs.push(values.map(formatLogValue).join(' ')); };
-  const studio = new Proxy(Object.create(null), {
-    get: (_target, name) => (typeof name === 'string' && toolNames.has(name)
-      ? (input: Record<string, unknown> = {}) => call(name, input)
-      : undefined),
+  const abort = new AbortController();
+  const pending = new Set<QuickJSDeferredPromise>();
+  const timers = new Set<NodeJS.Timeout>();
+  const deadline = Date.now() + timeoutMs;
+  let sliceStart = Date.now();
+  let interruptReason: string | undefined;
+  let closed = false;
+  let fail: (message: string) => void = () => {};
+  const failed = new Promise<{ fatal: string }>((resolve) => { fail = (message) => resolve({ fatal: message }); });
+
+  const module = await newQuickJSWASMModuleFromVariant(quickJSVariant);
+  const runtime = module.newRuntime();
+  runtime.setMemoryLimit(options.memoryLimitBytes ?? CODE_MODE_MEMORY_LIMIT_BYTES);
+  runtime.setMaxStackSize(MAX_STACK_BYTES);
+  runtime.setInterruptHandler(() => {
+    const now = Date.now();
+    if (now >= deadline) interruptReason = `Code timed out after ${timeoutMs} ms.`;
+    else if (now - sliceStart > maxSyncMs) {
+      interruptReason = `Code ran for ${maxSyncMs} ms without awaiting; split the work or await between steps.`;
+    }
+    return interruptReason !== undefined;
   });
-  const context = vm.createContext(
-    { studio, console: { log, info: log, warn: log, error: log } },
-    { codeGeneration: { strings: false, wasm: false } },
-  );
-  const source = /^\s*async\b/.test(code) ? `(${code})()` : `(async () => {\n${code}\n})()`;
+  const context = runtime.newContext();
+
+  const describe = (handle: QuickJSHandle): string => {
+    if (interruptReason) return interruptReason;
+    try {
+      return errorText(context.dump(handle));
+    } catch {
+      return 'Error: the sandbox stopped unexpectedly.';
+    }
+  };
+  const hostFailure = (error: unknown) => `Error: the sandbox stopped: ${errorText(error)}`;
+
+  // Runs queued promise callbacks inside the sandbox. Uncatchable errors
+  // (interrupts, out of memory) surface here and end the run.
+  const pumpJobs = () => {
+    sliceStart = Date.now();
+    const jobs = runtime.executePendingJobs();
+    if (jobs.error) {
+      const message = describe(jobs.error);
+      jobs.error.dispose();
+      fail(message);
+    }
+  };
+
+  // Host callbacks re-enter the sandbox; a failure there ends the run instead
+  // of escaping as an unhandled rejection.
+  const settle = (deferred: QuickJSDeferredPromise, apply: () => void) => {
+    pending.delete(deferred);
+    if (closed) return;
+    try {
+      apply();
+      deferred.dispose();
+      pumpJobs();
+    } catch (error) {
+      fail(hostFailure(error));
+    }
+  };
+
+  const newDeferred = () => {
+    const deferred = context.newPromise();
+    pending.add(deferred);
+    return deferred;
+  };
 
   let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`Code timed out after ${timeoutMs} ms.`)), timeoutMs);
-  });
   try {
-    const script = new vm.Script(source, { filename: 'code-mode.js' });
-    // The vm timeout covers synchronous code; the race covers awaited tool calls.
-    const running = script.runInContext(context, { timeout: timeoutMs }) as Promise<unknown>;
-    return { result: await Promise.race([running, timeout]), logs };
+    context.newFunction('__mcpCall', (nameHandle, inputHandle) => {
+      const name = context.getString(nameHandle);
+      const inputText = context.getString(inputHandle);
+      const deferred = newDeferred();
+      Promise.resolve()
+        .then(() => {
+          if (!toolNames.has(name)) throw new Error(`Unknown tool: ${name}`);
+          return call(name, JSON.parse(inputText) as unknown, abort.signal);
+        })
+        .then((value) => (value === undefined ? undefined : JSON.stringify(value)))
+        .then(
+          (text) => settle(deferred, () => {
+            if (text === undefined) deferred.resolve();
+            else context.newString(text).consume((handle) => deferred.resolve(handle));
+          }),
+          (error: unknown) => settle(deferred, () => {
+            const shape = error instanceof Error
+              ? { name: error.name, message: error.message }
+              : { name: 'Error', message: errorText(error) };
+            context.newError(shape).consume((handle) => deferred.reject(handle));
+          }),
+        );
+      return deferred.handle;
+    }).consume((fn) => context.setProp(context.global, '__mcpCall', fn));
+
+    context.newFunction('__mcpLog', (lineHandle) => {
+      logs.push(context.getString(lineHandle));
+    }).consume((fn) => context.setProp(context.global, '__mcpLog', fn));
+
+    context.newFunction('__mcpSleep', (msHandle) => {
+      const ms = Math.max(0, Math.min(context.getNumber(msHandle), deadline - Date.now()));
+      const deferred = newDeferred();
+      const sleepTimer = setTimeout(() => {
+        timers.delete(sleepTimer);
+        settle(deferred, () => deferred.resolve());
+      }, ms);
+      timers.add(sleepTimer);
+      return deferred.handle;
+    }).consume((fn) => context.setProp(context.global, '__mcpSleep', fn));
+
+    const setup = context.evalCode(prelude(toolNames), 'code-mode-prelude.js');
+    if (setup.error) {
+      const message = describe(setup.error);
+      setup.error.dispose();
+      return { error: message, logs };
+    }
+    setup.value.dispose();
+
+    const source = /^\s*async\b/.test(code) ? `(${code})()` : `(async () => {\n${code}\n})()`;
+    sliceStart = Date.now();
+    const evaluated = context.evalCode(source, 'code-mode.js');
+    if (evaluated.error) {
+      const message = describe(evaluated.error);
+      evaluated.error.dispose();
+      return { error: message, logs };
+    }
+    const settled = context.resolvePromise(evaluated.value);
+    evaluated.value.dispose();
+    pumpJobs();
+
+    const timeout = new Promise<{ fatal: string }>((resolve) => {
+      timer = setTimeout(() => resolve({ fatal: `Code timed out after ${timeoutMs} ms.` }), Math.max(0, deadline - Date.now()));
+    });
+    const outcome = await Promise.race([settled, failed, timeout]);
+    if ('fatal' in outcome) return { error: outcome.fatal, logs };
+    if (outcome.error) {
+      const message = describe(outcome.error);
+      outcome.error.dispose();
+      return { error: message, logs };
+    }
+    const result: unknown = context.dump(outcome.value);
+    outcome.value.dispose();
+    return { result, logs };
   } catch (error) {
-    return { error: formatLogValue(error), logs };
+    // The sandbox itself failed (for example the host stack ran out inside WebAssembly).
+    return { error: hostFailure(error), logs };
   } finally {
     clearTimeout(timer);
+    closed = true;
+    abort.abort(new Error('Code mode run ended.'));
+    for (const pendingTimer of timers) clearTimeout(pendingTimer);
+    for (const deferred of pending) {
+      try { deferred.dispose(); } catch { /* the instance is discarded below */ }
+    }
+    pending.clear();
+    try {
+      context.dispose();
+      runtime.dispose();
+    } catch {
+      // After out-of-memory or a host stack overflow QuickJS may refuse to free
+      // cleanly. This run's WebAssembly instance is dropped either way.
+    }
   }
 }

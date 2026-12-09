@@ -457,7 +457,7 @@ function registerCodeModeTools(
   server.registerTool(
     'execute',
     {
-      description: 'Run JavaScript (an async function body, or an async arrow function) with studio.<tool>(input) in scope. Batch a whole step into one call: await dependent calls in sequence and run independent ones with Promise.all (up to 16 at once; Promise.allSettled tolerates failures). Return a value or console.log what you need; failed tool calls throw.',
+      description: 'Run JavaScript (an async function body, or an async arrow function) with studio.<tool>(input) in scope. Batch a whole step into one call: await dependent calls in sequence and run independent ones with Promise.all (up to 16 at once; Promise.allSettled tolerates failures). Return a value or console.log what you need; failed tool calls throw. await sleep(ms) waits. Runs in a sandbox with no Node, file or network access.',
       inputSchema: fromJsonSchema<{ code: string }>({
         type: 'object',
         properties: { code: { type: 'string', description: 'e.g. const r = await studio.get_place_info({}); return r.placeId;' } },
@@ -479,15 +479,21 @@ function registerCodeModeTools(
         if (next) next();
         else active--;
       };
-      const call = async (name: string, input: Record<string, unknown>) => {
+      const call = async (name: string, input: unknown, runSignal: AbortSignal) => {
         const checked = await inputSchemas.get(name)!['~standard'].validate(input);
         if (checked.issues) {
           throw new Error(`${name}: invalid input: ${checked.issues.map((issue) => issue.message).join('; ')}`);
         }
         await acquire();
+        if (runSignal.aborted) {
+          release();
+          throw new Error(`${name}: not sent, the code already finished or timed out`);
+        }
         let result: CallToolResult;
         try {
-          const raw = await options.invoke(options.getTools(), name, checked.value, { signal: context.mcpReq.signal });
+          // Tools that accept cancellation stop when the client cancels or the code run ends.
+          const signal = AbortSignal.any([context.mcpReq.signal, runSignal]);
+          const raw = await options.invoke(options.getTools(), name, checked.value, { signal });
           result = normalizeToolResult(raw, 'modern');
           release();
         } catch (error) {
