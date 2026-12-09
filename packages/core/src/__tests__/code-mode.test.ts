@@ -46,7 +46,7 @@ describe('code mode', () => {
   test('runs code with only studio and console in scope', async () => {
     const run = await runCode(
       'console.log("hi", {a: 1}); return [typeof process, typeof require, await studio.echo({ x: 2 })];',
-      async (_name, input) => input.x,
+      async (_name, input) => (input as { x: number }).x,
       new Set(['echo']),
       1000,
     );
@@ -54,6 +54,53 @@ describe('code mode', () => {
     expect((await runCode('async () => 7', async () => 0, new Set(), 1000)).result).toBe(7);
     expect((await runCode('while (true) {}', async () => 0, new Set(), 50)).error).toMatch(/timed out/);
     expect((await runCode('throw new TypeError("boom")', async () => 0, new Set(), 1000)).error).toBe('TypeError: boom');
+  });
+
+  test('sandbox blocks host escapes', async () => {
+    const run = await runCode(
+      'return [this.constructor.constructor("return typeof process")(), console.log.constructor("return typeof require")(), typeof studio.echo.constructor("return globalThis.__mcpCall")(), typeof fetch];',
+      async () => 0,
+      new Set(['echo']),
+      1000,
+    );
+    expect(run).toEqual({ result: ['undefined', 'undefined', 'undefined', 'undefined'], logs: [] });
+  });
+
+  test('stops busy loops after an await, without blocking for the whole timeout', async () => {
+    const started = Date.now();
+    const run = await runCode('await sleep(1); while (true) {}', async () => 0, new Set(), 60_000, { maxSyncMs: 50 });
+    expect(run.error).toMatch(/without awaiting/);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  test('times out while awaiting and aborts tool calls still in flight', async () => {
+    let signal: AbortSignal | undefined;
+    const run = await runCode(
+      'await studio.hang({});',
+      (_name, _input, runSignal) => { signal = runSignal; return new Promise(() => {}); },
+      new Set(['hang']),
+      50,
+    );
+    expect(run.error).toMatch(/timed out after 50 ms/);
+    expect(signal?.aborted).toBe(true);
+  });
+
+  test('sleep and setTimeout wait inside the sandbox', async () => {
+    const run = await runCode(
+      'const t = Date.now(); await sleep(20); let fired = false; const id = setTimeout(() => { fired = "cancelled" }, 5); clearTimeout(id); await new Promise((r) => setTimeout(r, 10)); return [Date.now() - t >= 25, fired];',
+      async () => 0,
+      new Set(),
+      1000,
+    );
+    expect(run).toEqual({ result: [true, false], logs: [] });
+  });
+
+  test('limits memory and stack, and keeps working afterwards', async () => {
+    const memory = await runCode('const a = []; while (true) a.push(new Float64Array(1e5));', async () => 0, new Set(), 10_000, { memoryLimitBytes: 8 * 1024 * 1024 });
+    expect(memory.error).toMatch(/out of memory/i);
+    const stack = await runCode('function f() { return f(); } return f();', async () => 0, new Set(), 10_000);
+    expect(stack.error).toMatch(/stack/i);
+    expect((await runCode('return 1 + 1;', async () => 0, new Set(), 1000)).result).toBe(2);
   });
 
   test('exposes only search and execute, and execute chains tool calls', async () => {
