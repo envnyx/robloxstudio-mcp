@@ -153,19 +153,35 @@ Cloudflare's [Code Mode](https://blog.cloudflare.com/code-mode/) and its
 
 - `search`: keywords in, TypeScript signatures out (an empty query lists every tool).
   Several exact tool names separated by spaces return exactly those signatures in one call.
+  The script tools (`get_script_source`, `set_script_source`, `edit_script_lines`,
+  `insert_script_lines`, `delete_script_lines`, `grep_scripts`,
+  `find_and_replace_in_scripts`), `upload_asset`, `search_assets` and
+  `get_asset_details` also declare the shape of their results; other tools return `any`.
 - `execute`: JavaScript that calls `studio.<tool_name>(input)`, chains calls and
   returns only what the model needs. Inputs are checked against each tool's schema.
   Independent calls in a `Promise.all` run in parallel (up to 16 at once; the rest
   wait). Use `Promise.allSettled` to keep the other results when one call fails.
+  `await sleep(ms)` (or `setTimeout`) waits, for example during a playtest.
 
 ```bash
 claude mcp add robloxstudio -- npx -y @envnyx/robloxstudio-mcp@latest --auto-install-plugin --code-mode
 ```
 
-With the 51 standard tools, the `tools/list` payload drops from 53,463 to 1,002
-characters. The code runs in a `node:vm` context with only `studio` and `console`
-in scope and a 5 minute limit. That is not a security sandbox, so code mode is
-off by default and meant for agents you already trust with `execute_luau`.
+With the 51 standard tools, the `tools/list` payload drops from 53,463 to 1,360
+characters.
+
+The code runs in a [QuickJS](https://github.com/justjake/quickjs-emscripten)
+WebAssembly sandbox, a new one for each `execute` call. It has only `studio`,
+`console`, `sleep` and `setTimeout` in scope: no Node APIs, files, network or
+environment variables, so it cannot read your Open Cloud API key. Each run is
+limited to 256 MiB of memory and 5 minutes, and any stretch of code that runs
+for 10 seconds without an `await` is stopped so it cannot freeze the server. When
+a run ends, calls still running are cancelled where the tool supports it
+(`grep_scripts`, the `eval_*_runtime` waits, playtest control, `get_runtime_logs`,
+`get_request_status`, `import_rbxm`); other calls, such as script writes, finish,
+and cancelling never undoes changes already made. Tool calls still act on Studio and Roblox as usual, so
+code mode is off by default and meant for agents you already trust with
+`execute_luau`.
 
 ## Inspector edition
 

@@ -1,4 +1,5 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { CODE_MODE_RESULT_SCHEMAS } from '../code-mode-results.js';
 import { CODE_MODE_MAX_PARALLEL_CALLS, runCode, schemaToTs, searchTools } from '../code-mode.js';
 import { createToolServer, publicToolDefinition } from '../mcp-runtime.js';
 import { TOOL_DEFINITIONS } from '../tools/definitions.js';
@@ -39,7 +40,7 @@ describe('code mode', () => {
     const catalog = TOOL_DEFINITIONS.map(publicToolDefinition);
     const found = searchTools(catalog, 'script source', 3);
     expect(found).toContain('get_script_source(input:');
-    expect(found.match(/\): Promise<any>;/g)).toHaveLength(3);
+    expect(found.match(/\): Promise</g)).toHaveLength(3);
     expect(searchTools(catalog, 'zzzz-nothing')).toMatch(/No tools match/);
   });
 
@@ -137,7 +138,24 @@ describe('code mode', () => {
     for (const name of ['get_script_source', 'edit_script_lines', 'grep_scripts']) {
       expect(found).toContain(`${name}(input:`);
     }
-    expect(found.match(/\): Promise<any>;/g)).toHaveLength(3);
+    expect(found.match(/\): Promise</g)).toHaveLength(3);
+  });
+
+  test('script, upload and Creator Store search tools declare their result shapes', () => {
+    const catalog = TOOL_DEFINITIONS.map(publicToolDefinition);
+    const names = new Set(catalog.map((tool) => tool.name));
+    for (const name of Object.keys(CODE_MODE_RESULT_SCHEMAS)) {
+      expect(names.has(name)).toBe(true);
+      const declaration = searchTools(catalog, name);
+      expect(declaration).toContain(`${name}(input:`);
+      expect(declaration).not.toContain('Promise<any>');
+    }
+    expect(Object.keys(CODE_MODE_RESULT_SCHEMAS).sort()).toEqual([
+      'delete_script_lines', 'edit_script_lines', 'find_and_replace_in_scripts', 'get_asset_details', 'get_script_source',
+      'grep_scripts', 'insert_script_lines', 'search_assets', 'set_script_source', 'upload_asset',
+    ]);
+    expect(searchTools(catalog, 'get_script_source')).toMatch(/revision\?: string;[\s\S]*source: string;\n\}>;/);
+    expect(searchTools(catalog, 'get_place_info')).toContain('Promise<any>');
   });
 
   test('runs independent calls in parallel up to the cap', async () => {

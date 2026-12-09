@@ -491,7 +491,7 @@ function registerCodeModeTools(
         }
         let result: CallToolResult;
         try {
-          // Stop the Studio call when the client cancels or the code run ends (timeout or finish).
+          // Tools that accept cancellation stop when the client cancels or the code run ends.
           const signal = AbortSignal.any([context.mcpReq.signal, runSignal]);
           const raw = await options.invoke(options.getTools(), name, checked.value, { signal });
           result = normalizeToolResult(raw, 'modern');

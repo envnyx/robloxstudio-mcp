@@ -9,6 +9,7 @@ import {
   type QuickJSDeferredPromise,
   type QuickJSHandle,
 } from 'quickjs-emscripten-core';
+import { CODE_MODE_RESULT_SCHEMAS } from './code-mode-results.js';
 import { quickJSVariant } from './quickjs-variant.js';
 
 type JsonSchema = Record<string, unknown>;
@@ -70,7 +71,9 @@ export function schemaToTs(schema: unknown, indent = ''): string {
 }
 
 export function toolDeclaration(tool: CodeModeTool): string {
-  return `${docComment(tool.description, '')}${tool.name}(input: ${schemaToTs(tool.inputSchema)}): Promise<any>;`;
+  const resultSchema = CODE_MODE_RESULT_SCHEMAS[tool.name];
+  const result = resultSchema ? schemaToTs(resultSchema) : 'any';
+  return `${docComment(tool.description, '')}${tool.name}(input: ${schemaToTs(tool.inputSchema)}): Promise<${result}>;`;
 }
 
 /** Keyword search over tool names and descriptions; an empty query lists every tool. */
