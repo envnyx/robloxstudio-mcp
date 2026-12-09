@@ -144,7 +144,7 @@ See [Native Linux with Wine](docs/configuration.md#native-linux-with-wine).
 
 </details>
 
-## Code mode (fewer tokens)
+## Code mode (Reduce Token Usage / Increased Productivity)
 
 Add `--code-mode` (or set `ROBLOX_MCP_CODE_MODE=1`, which also works for the
 inspector edition) to replace the full tool list with two tools, following
