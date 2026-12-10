@@ -1925,6 +1925,51 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       }
     }
   },
+  {
+    name: 'character_navigation',
+    category: 'write',
+    description: 'Use to walk the local player\'s character in a live playtest client to a position or instance.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        position: {
+          type: 'array',
+          items: { type: 'number' },
+          minItems: 3,
+          maxItems: 3,
+          description: 'World point [x, y, z]; excludes instance_path.'
+        },
+        instance_path: {
+          type: 'string',
+          description: 'BasePart, Model, or Attachment to walk to; excludes position.'
+        },
+        speed: {
+          type: 'number',
+          description: 'WalkSpeed in studs/s for the walk, restored after.'
+        },
+        pathfinding: {
+          type: 'boolean',
+          description: 'Route around obstacles with PathfindingService; default true.'
+        },
+        timeout_s: {
+          type: 'number',
+          description: 'Seconds before giving up; default 20, max 60.'
+        },
+        tolerance: {
+          type: 'number',
+          description: 'Arrival radius in studs, measured flat; default 3.'
+        },
+        target: {
+          type: 'string',
+          description: 'Client peer such as client-1; defaults to the running one.'
+        },
+        instance_id: {
+          type: 'string',
+          description: 'Studio process ID when ambiguous.'
+        }
+      }
+    }
+  },
 
   // === Per-peer memory breakdown ===
   {

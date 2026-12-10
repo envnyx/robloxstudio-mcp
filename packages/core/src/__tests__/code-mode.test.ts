@@ -151,7 +151,7 @@ describe('code mode', () => {
       expect(declaration).not.toContain('Promise<any>');
     }
     expect(Object.keys(CODE_MODE_RESULT_SCHEMAS).sort()).toEqual([
-      'delete_script_lines', 'edit_script_lines', 'eval_client_runtime', 'eval_server_runtime', 'execute_luau',
+      'character_navigation', 'delete_script_lines', 'edit_script_lines', 'eval_client_runtime', 'eval_server_runtime', 'execute_luau',
       'find_and_replace_in_scripts', 'get_asset_details', 'get_request_status', 'get_runtime_logs', 'get_script_source',
       'grep_scripts', 'insert_script_lines', 'multiplayer_playtest', 'search_assets', 'set_script_source',
       'simulate_keyboard_input', 'simulate_mouse_input', 'solo_playtest', 'upload_asset',

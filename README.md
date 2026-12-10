@@ -158,7 +158,8 @@ Cloudflare's [Code Mode](https://blog.cloudflare.com/code-mode/) and its
   `find_and_replace_in_scripts`), `upload_asset`, `search_assets`,
   `get_asset_details` and the testing tools (`execute_luau`, `eval_server_runtime`,
   `eval_client_runtime`, `solo_playtest`, `multiplayer_playtest`, `get_runtime_logs`,
-  `get_request_status`, `simulate_mouse_input`, `simulate_keyboard_input`) also declare
+  `get_request_status`, `simulate_mouse_input`, `simulate_keyboard_input`,
+  `character_navigation`) also declare
   the shape of their results; other tools return `any`. A call that outlasts the
   response budget resolves to a pending `requestId` for `get_request_status`.
 - `execute`: JavaScript that calls `studio.<tool_name>(input)`, chains calls and

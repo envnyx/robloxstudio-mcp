@@ -85,6 +85,7 @@ capture_screenshot returns the 3D viewport for the edit view or, during a playte
 - Capture the viewport with capture_screenshot before simulate_mouse_input so the pixel coordinates match. Keyboard input should target a live client when game input is under test.
 - Mouse movement needs a client with a mouse; stop touch device emulation with set_device_simulator stopSimulation=true first.
 - To chain inputs in one call or target a GUI element by path, run execute_luau on that client and call UserInputService:CreateVirtualInput() (SendMouseButton, SendMousePosition, SendPointerAction, SendKey, SendTextInput). Convert a GuiObject's AbsolutePosition to viewport pixels by adding GuiService:GetGuiInset() unless its ScreenGui ignores the inset. Wrap the steps in pcall and release held keys and buttons in the same script; its VirtualInput is separate from the one simulate_mouse_input and simulate_keyboard_input use.
+- To walk the player's character during a playtest, use character_navigation with a position or instance_path. It routes around obstacles with PathfindingService unless pathfinding=false, and reports reached, reason (arrived, timeout, stuck, died) and the final position. It fails fast when the game anchors the character, for example on a start screen.
 - Do not lock the cursor (MouseBehavior.LockCenter, first-person camera) or call SendMouseDelta: Studio pins and hides the user's real OS cursor while it is locked.
 
 ## Debugging and profiling
