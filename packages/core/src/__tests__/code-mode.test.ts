@@ -1,17 +1,29 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { CODE_MODE_RESULT_SCHEMAS } from '../code-mode-results.js';
-import { CODE_MODE_MAX_PARALLEL_CALLS, runCode, schemaToTs, searchTools } from '../code-mode.js';
+import {
+  formatExecutionResult,
+  formatPythonParams,
+  getToolDocs,
+  listToolFiles,
+  parseToolFilePath,
+  readToolFile,
+  runCode,
+  schemaToPython,
+  type CodeModeCatalog,
+  type ToolCall,
+} from '../code-mode.js';
 import { createToolServer, publicToolDefinition } from '../mcp-runtime.js';
 import { TOOL_DEFINITIONS } from '../tools/definitions.js';
 import type { RobloxStudioTools } from '../tools/index.js';
 
-async function connect(invoke: Parameters<typeof createToolServer>[0]['invoke'], codeMode: boolean) {
+async function connect(invoke: Parameters<typeof createToolServer>[0]['invoke'], codeMode: boolean, extra: Partial<Parameters<typeof createToolServer>[0]> = {}) {
   const server = createToolServer({
     config: { name: 'test', version: '1.0.0', tools: TOOL_DEFINITIONS },
     getTools: () => ({}) as RobloxStudioTools,
     invoke,
     era: 'modern',
     codeMode,
+    ...extra,
   });
   const client = new Client({ name: 'test-client', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -23,88 +35,209 @@ async function connect(invoke: Parameters<typeof createToolServer>[0]['invoke'],
 const text = (result: { content?: unknown }) =>
   (result.content as Array<{ type: string; text?: string }>).find((block) => block.type === 'text')?.text ?? '';
 
+const catalog = (bindingLevel: CodeModeCatalog['bindingLevel'] = 'server'): CodeModeCatalog => ({
+  tools: TOOL_DEFINITIONS.map(publicToolDefinition),
+  bindingLevel,
+  instructions: 'Use canonical DataModel paths returned by tools.',
+});
+
+const echo: ToolCall = async (tool, args) => ({ kind: 'ok', text: JSON.stringify({ tool, args }) });
+const run = (code: string, call: ToolCall = echo, timeoutMs = 5_000, limits = {}) =>
+  runCode(code, call, ['echo', 'fails', 'hang', 'get_place_info'], { timeoutMs, limits });
+
 describe('code mode', () => {
-  test('renders JSON Schema as TypeScript', () => {
-    expect(schemaToTs({
+  test('renders JSON Schema as Python types and signatures', () => {
+    expect(schemaToPython({ type: 'string' })).toBe('str');
+    expect(schemaToPython({ type: 'array', items: { type: 'integer' } })).toBe('list[int]');
+    expect(schemaToPython({ enum: ['a', 'b'] })).toBe('Literal["a", "b"]');
+    expect(schemaToPython({ anyOf: [{ type: 'string' }, { type: 'null' }] })).toBe('str | None');
+    expect(schemaToPython({ const: true })).toBe('Literal[True]');
+    expect(formatPythonParams({
       type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Instance path' },
-        mode: { enum: ['a', 'b'] },
-        ids: { type: 'array', items: { type: 'integer' } },
-      },
+      properties: { path: { type: 'string' }, mode: { enum: ['a', 'b'] }, depth: { type: 'number' } },
       required: ['path'],
-    })).toBe('{\n  /** Instance path */\n  path: string;\n  mode?: "a" | "b";\n  ids?: number[];\n}');
+    })).toBe('path: str, depth: float = None, mode: Literal["a", "b"] = None');
   });
 
-  test('search ranks name matches and returns signatures', () => {
-    const catalog = TOOL_DEFINITIONS.map(publicToolDefinition);
-    const found = searchTools(catalog, 'script source', 3);
-    expect(found).toContain('get_script_source(input:');
-    expect(found.match(/\): Promise</g)).toHaveLength(3);
-    expect(searchTools(catalog, 'zzzz-nothing')).toMatch(/No tools match/);
+  test('listToolFiles lists the studio server, or one file per tool at tool binding level', () => {
+    const server = listToolFiles(catalog());
+    expect(server).toContain('# Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode');
+    expect(server).toContain('servers/\n  studio.pyi');
+    const tool = listToolFiles(catalog('tool'));
+    expect(tool).toContain('  studio/\n');
+    expect(tool).toContain('    get_script_source.pyi');
   });
 
-  test('runs code with only studio and console in scope', async () => {
-    const run = await runCode(
-      'console.log("hi", {a: 1}); return [typeof process, typeof require, await studio.echo({ x: 2 })];',
-      async (_name, input) => (input as { x: number }).x,
-      new Set(['echo']),
-      1000,
-    );
-    expect(run).toEqual({ result: ['undefined', 'undefined', 2], logs: ['hi {"a":1}'] });
-    expect((await runCode('async () => 7', async () => 0, new Set(), 1000)).result).toBe(7);
-    expect((await runCode('while (true) {}', async () => 0, new Set(), 50)).error).toMatch(/timed out/);
-    expect((await runCode('throw new TypeError("boom")', async () => 0, new Set(), 1000)).error).toBe('TypeError: boom');
+  test('readToolFile returns compact Python signatures and accepts common spellings', () => {
+    const file = readToolFile(catalog(), 'servers/studio.pyi');
+    expect(file.isError).toBeUndefined();
+    expect(file.text).toMatch(/^# Total lines: \d+ \(this is the complete file, no need to paginate\)\n# studio server tools/);
+    expect(file.text).toContain('def get_script_source(instancePath: str');
+    expect(file.text).toContain('# ---- server instructions ----\n# Use canonical DataModel paths returned by tools.');
+    expect(file.text.match(/^def /gm)).toHaveLength(TOOL_DEFINITIONS.length);
+    for (const spelling of ['studio.pyi', 'studio', '/servers/studio.pyi']) {
+      expect(readToolFile(catalog(), spelling).text).toBe(file.text);
+    }
+    const one = readToolFile(catalog('tool'), 'servers/studio/get_script_source.pyi');
+    expect(one.text).toContain('# studio.get_script_source tool');
+    expect(one.text.match(/^def /gm)).toHaveLength(1);
+    expect(readToolFile(catalog(), 'studio.get_script_source').text.match(/^def /gm)).toHaveLength(1);
+    expect(readToolFile(catalog(), 'servers/studio.pyi', 2, 3).text.split('\n')).toHaveLength(2);
+    expect(readToolFile(catalog(), 'servers/github.pyi')).toMatchObject({ isError: true });
+    expect(readToolFile(catalog(), 'servers/studio/nope.pyi')).toMatchObject({ isError: true });
+    expect(parseToolFilePath('../etc/passwd')).toBeUndefined();
   });
 
-  test('sandbox blocks host escapes', async () => {
-    const run = await runCode(
-      'return [this.constructor.constructor("return typeof process")(), console.log.constructor("return typeof require")(), typeof studio.echo.constructor("return globalThis.__mcpCall")(), typeof fetch];',
-      async () => 0,
-      new Set(['echo']),
-      1000,
-    );
-    expect(run).toEqual({ result: ['undefined', 'undefined', 'undefined', 'undefined'], logs: [] });
+  test('getToolDocs documents arguments and the known result shape', () => {
+    const docs = getToolDocs(catalog(), 'studio', 'get_script_source');
+    expect(docs.isError).toBeUndefined();
+    expect(docs.text).toContain('# Documentation for studio.get_script_source tool');
+    expect(docs.text).toContain('    Args:\n        instancePath (str): ');
+    expect(docs.text).toContain('(required)');
+    expect(docs.text).toContain('dict with keys:');
+    expect(docs.text).toContain('"source" (str)');
+    expect(docs.text).toContain('result = studio.get_script_source(instancePath="...")');
+    // Calls that outlast the response budget answer with a pending ticket.
+    expect(getToolDocs(catalog(), 'studio', 'eval_server_runtime').text).toContain('"state" (Literal["pending"])');
+    expect(getToolDocs(catalog(), 'studio', 'get_runtime_logs').text).toContain('Literal["OUT", "WARN", "ERR", "INFO"]');
+    expect(getToolDocs(catalog(), 'studio', 'get_place_info').text).toContain('Check type(result) before indexing it.');
+    expect(getToolDocs(catalog(), 'servers/studio.pyi', 'studio.get_place_info()').isError).toBeUndefined();
+    expect(getToolDocs(catalog(), 'github', 'x')).toMatchObject({ isError: true });
+    expect(getToolDocs(catalog(), 'studio', 'nope')).toMatchObject({ isError: true });
   });
 
-  test('stops busy loops after an await, without blocking for the whole timeout', async () => {
+  test('every tool with a declared result shape exists and renders it', () => {
+    const names = new Set(TOOL_DEFINITIONS.map((tool) => tool.name));
+    for (const name of Object.keys(CODE_MODE_RESULT_SCHEMAS)) {
+      expect(names.has(name)).toBe(true);
+      expect(getToolDocs(catalog(), 'studio', name).text).not.toContain('Check type(result) before indexing it.');
+    }
+  });
+
+  test('runs Starlark that calls tools with keyword arguments', async () => {
+    const result = await run('r = studio.echo(path="game.Workspace", depth=2)\nprint(r["tool"])\nresult = r["args"]');
+    expect(result.errors).toBeUndefined();
+    expect(result.logs).toEqual(['echo']);
+    expect(result.result).toEqual({ path: 'game.Workspace', depth: 2 });
+    expect((await run('result = studio.get_place_info()', async () => ({ kind: 'ok', text: '{"placeId": 1818}' }))).result).toEqual({ placeId: 1818 });
+    // Integers stay ints: type() reports int and arithmetic is exact.
+    expect((await run('r = studio.get_place_info()\nresult = [type(r["placeId"]), r["placeId"] + 1]', async () => ({ kind: 'ok', text: '{"placeId": 9007199254740993}' }))).result)
+      .toEqual(['int', 9007199254740994]);
+    // Plain text stays a str.
+    expect((await run('result = studio.echo()', async () => ({ kind: 'ok', text: 'hello' }))).result).toBe('hello');
+  });
+
+  test('a failed call is an error value the script can check', async () => {
+    const result = await run('r = studio.fails()\nresult = r.error if hasattr(r, "error") else "ok"', async () => ({ kind: 'error', text: 'missing game.X' }));
+    expect(result.result).toBe('missing game.X');
+    expect(result.failedToolCalls).toBe(1);
+    expect(result.logs).toEqual(['[TOOL] studio.fails returned an error: missing game.X']);
+    const stopped = await run('r = studio.fails()\nif hasattr(r, "error"):\n  fail(r.error)', async () => ({ kind: 'error', text: 'boom' }));
+    expect(stopped.errors?.message).toContain('fail: boom');
+    expect(stopped.errors?.hints[0]).toMatch(/stopped itself with fail/);
+  });
+
+  test('reports Python habits with hints', async () => {
+    const tryExcept = await run('try:\n  x = 1\nexcept:\n  pass');
+    expect(tryExcept.errors?.kind).toBe('syntax');
+    expect(tryExcept.errors?.hints.join('\n')).toContain('try/except');
+    const missing = await run('r = studio.echo()\nresult = r["nope"]');
+    expect(missing.errors?.hints.join('\n')).toContain('sorted(r.keys())');
+    const unknownTool = await run('studio.not_a_tool()');
+    expect(unknownTool.errors?.hints.join('\n')).toContain('readToolFile lists the exact tool names of studio');
+    const positional = await run('studio.echo("x")');
+    expect(positional.errors?.message).toContain('takes keyword arguments');
+  });
+
+  test('the sandbox reaches nothing but the bound tools', async () => {
+    const result = await run('result = [dir(studio), type(json), type(math)]');
+    expect(result.result).toEqual([['echo', 'fails', 'get_place_info', 'hang'], 'module', 'module']);
+    for (const code of ['load("os", "x")', 'import os', 'open("/etc/passwd")', 'result = process']) {
+      expect((await run(code)).errors).toBeDefined();
+    }
+  });
+
+  test('enforces step, memory, tool-call and output limits', async () => {
     const started = Date.now();
-    const run = await runCode('await sleep(1); while (true) {}', async () => 0, new Set(), 60_000, { maxSyncMs: 50 });
-    expect(run.error).toMatch(/without awaiting/);
+    const loop = await run('while True:\n  pass', echo, 60_000, { max_steps: 100_000 });
+    expect(loop.errors?.message).toContain('too many steps');
     expect(Date.now() - started).toBeLessThan(5_000);
+    const memory = await run('l = []\nfor i in range(100000):\n  l.append("x" * 1000)', echo, 60_000, { max_memory_bytes: 1 << 20 });
+    expect(memory.errors?.message).toMatch(/resource limit/);
+    const calls = await run('for i in range(5):\n  studio.echo()', echo, 60_000, { max_tool_calls: 3 });
+    expect(calls.errors?.message).toContain('tool call limit exceeded');
+    const big = await run('result = studio.echo()', async () => ({ kind: 'ok', text: JSON.stringify('x'.repeat(5000)) }), 60_000, { max_value_bytes: 1024 });
+    expect(big.errors?.message).toContain('exceeds size limit');
+    // The next run is unaffected.
+    expect((await run('result = 1 + 1')).result).toBe(2);
   });
 
-  test('times out while awaiting and aborts tool calls still in flight', async () => {
+  test('times out while a tool call hangs, and aborts it', async () => {
     let signal: AbortSignal | undefined;
-    const run = await runCode(
-      'await studio.hang({});',
-      (_name, _input, runSignal) => { signal = runSignal; return new Promise(() => {}); },
-      new Set(['hang']),
-      50,
-    );
-    expect(run.error).toMatch(/timed out after 50 ms/);
+    const result = await run('studio.hang()\nresult = "after"', async (_tool, _args, runSignal) => {
+      signal = runSignal;
+      return new Promise(() => {});
+    }, 100);
+    expect(result.errors?.message).toContain('Code timed out after 100 ms');
     expect(signal?.aborted).toBe(true);
   });
 
-  test('sleep and setTimeout wait inside the sandbox', async () => {
-    const run = await runCode(
-      'const t = Date.now(); await sleep(20); let fired = false; const id = setTimeout(() => { fired = "cancelled" }, 5); clearTimeout(id); await new Promise((r) => setTimeout(r, 10)); return [Date.now() - t >= 25, fired];',
-      async () => 0,
-      new Set(),
-      1000,
+  test('sleep waits inside the sandbox and is bounded by the timeout', async () => {
+    const started = Date.now();
+    const result = await run('sleep(0.05)\nresult = "woke"');
+    expect(result.result).toBe('woke');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(45);
+    const long = await run('sleep(60)', echo, 100);
+    expect(long.errors?.message).toContain('timed out');
+  });
+
+  test('runs execute calls concurrently in separate sandboxes', async () => {
+    const results = await Promise.all(Array.from({ length: 4 }, (_, i) => run(`x = ${i}\nsleep(0.02)\nresult = x`)));
+    expect(results.map((result) => result.result)).toEqual([0, 1, 2, 3]);
+  });
+
+  test('gather runs deferred calls in parallel, up to 16 at once, in order', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const slow: ToolCall = async (tool, args) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      inFlight--;
+      return tool === 'fails' ? { kind: 'error', text: `bad ${String(args.i)}` } : { kind: 'ok', text: JSON.stringify(args.i) };
+    };
+    const started = Date.now();
+    const result = await run(
+      'calls = [studio.echo.defer(i=i) for i in range(32)] + [studio.fails.defer(i=99)]\nrs = gather(calls)\nresult = [len(rs), rs[0], rs[31], rs[32].error]',
+      slow,
     );
-    expect(run).toEqual({ result: [true, false], logs: [] });
+    const elapsed = Date.now() - started;
+    expect(result.errors).toBeUndefined();
+    expect(result.result).toEqual([33, 0, 31, 'bad 99']);
+    expect(result.failedToolCalls).toBe(1);
+    expect(maxInFlight).toBe(16);
+    // 33 calls of 20 ms take about 3 rounds in parallel, not 660 ms one by one.
+    expect(elapsed).toBeLessThan(500);
+    expect((await run('gather([1])')).errors?.message).toContain('studio.<tool>.defer');
+    expect((await run('gather([studio.echo.defer() for i in range(5)])', echo, 5_000, { max_tool_calls: 4 })).errors?.message)
+      .toContain('tool call limit exceeded');
   });
 
-  test('limits memory and stack, and keeps working afterwards', async () => {
-    const memory = await runCode('const a = []; while (true) a.push(new Float64Array(1e5));', async () => 0, new Set(), 10_000, { memoryLimitBytes: 8 * 1024 * 1024 });
-    expect(memory.error).toMatch(/out of memory/i);
-    const stack = await runCode('function f() { return f(); } return f();', async () => 0, new Set(), 10_000);
-    expect(stack.error).toMatch(/stack/i);
-    expect((await runCode('return 1 + 1;', async () => 0, new Set(), 1000)).result).toBe(2);
+  test('a timeout stops a gather and aborts its calls', async () => {
+    let aborted = 0;
+    const result = await run('gather([studio.hang.defer() for i in range(3)])', async (_tool, _args, signal) => new Promise((resolve) => {
+      signal.addEventListener('abort', () => { aborted++; resolve({ kind: 'ok', text: '1' }); });
+    }), 100);
+    expect(result.errors?.message).toContain('Code timed out after 100 ms');
+    expect(aborted).toBe(3);
   });
 
-  test('exposes only search and execute, and execute chains tool calls', async () => {
+  test('returns the result as compact JSON', () => {
+    expect(formatExecutionResult({ hasResult: true, result: { b: [1, 2], a: 'x' }, logs: [], serverKeys: ['studio'] }).text)
+      .toBe('Execution completed successfully.\nReturn value: {"a":"x","b":[1,2]}');
+  });
+
+  test('exposes the four Bifrost meta-tools, and executeToolCode chains calls', async () => {
     const calls: string[] = [];
     const { client, close } = await connect(async (_tools, name, args) => {
       calls.push(name);
@@ -114,63 +247,42 @@ describe('code mode', () => {
     }, true);
     try {
       const listed = (await client.listTools()).tools.map((tool) => tool.name);
-      expect(listed).toEqual(['search', 'execute']);
+      expect(listed).toEqual(['listToolFiles', 'readToolFile', 'getToolDocs', 'executeToolCode']);
 
-      const ok = await client.callTool({ name: 'execute', arguments: { code: 'const p = await studio.get_place_info({}); return p.placeId;' } });
+      expect(text(await client.callTool({ name: 'listToolFiles', arguments: {} }))).toContain('studio.pyi');
+      expect(text(await client.callTool({ name: 'readToolFile', arguments: { fileName: 'servers/studio.pyi' } }))).toContain('def get_place_info(');
+      expect(text(await client.callTool({ name: 'getToolDocs', arguments: { server: 'studio', tool: 'get_script_source' } }))).toContain('Returns:');
+
+      const ok = await client.callTool({ name: 'executeToolCode', arguments: { code: 'p = studio.get_place_info()\nresult = p["placeId"]' } });
       expect(ok.isError).toBeFalsy();
-      expect(text(ok)).toBe('123');
+      expect(text(ok)).toBe('Execution completed successfully.\nReturn value: 123');
 
-      const failed = await client.callTool({ name: 'execute', arguments: { code: 'try { await studio.get_script_source({ instancePath: "game.X" }); } catch (e) { return e.message; }' } });
+      const failed = await client.callTool({ name: 'executeToolCode', arguments: { code: 'r = studio.get_script_source(instancePath="game.X")\nprint(r.error)' } });
+      expect(failed.isError).toBeFalsy();
       expect(text(failed)).toContain('missing game.X');
+      expect(text(failed)).toContain('1 nested tool call failed');
 
-      const invalid = await client.callTool({ name: 'execute', arguments: { code: 'await studio.get_script_source({});' } });
-      expect(invalid.isError).toBe(true);
-      expect(text(invalid)).toContain('invalid input');
+      const invalid = await client.callTool({ name: 'executeToolCode', arguments: { code: 'r = studio.get_script_source()\nresult = r.error' } });
+      expect(text(invalid)).toContain('invalid arguments');
+
+      const empty = await client.callTool({ name: 'executeToolCode', arguments: { code: 'x = 1' } });
+      expect(empty.isError).toBe(true);
+      expect(text(empty)).toContain('produced no data');
+
+      const broken = await client.callTool({ name: 'executeToolCode', arguments: { code: 'result = undefined_name' } });
+      expect(broken.isError).toBe(true);
+      expect(text(broken)).toMatch(/^Execution (runtime|syntax) error:/);
+      expect(text(broken)).toContain('Available server keys: studio');
       expect(calls).toEqual(['get_place_info', 'get_script_source']);
     } finally {
       await close();
     }
   });
 
-  test('search returns several exact tool names in one call, ignoring limit', () => {
-    const catalog = TOOL_DEFINITIONS.map(publicToolDefinition);
-    const found = searchTools(catalog, 'get_script_source edit_script_lines grep_scripts', 1);
-    for (const name of ['get_script_source', 'edit_script_lines', 'grep_scripts']) {
-      expect(found).toContain(`${name}(input:`);
-    }
-    expect(found.match(/\): Promise</g)).toHaveLength(3);
-  });
-
-  test('script, upload, Creator Store search and testing tools declare their result shapes', () => {
-    const catalog = TOOL_DEFINITIONS.map(publicToolDefinition);
-    const names = new Set(catalog.map((tool) => tool.name));
-    for (const name of Object.keys(CODE_MODE_RESULT_SCHEMAS)) {
-      expect(names.has(name)).toBe(true);
-      const declaration = searchTools(catalog, name);
-      expect(declaration).toContain(`${name}(input:`);
-      expect(declaration).not.toContain('Promise<any>');
-    }
-    expect(Object.keys(CODE_MODE_RESULT_SCHEMAS).sort()).toEqual([
-      'character_navigation', 'delete_script_lines', 'edit_script_lines', 'eval_client_runtime', 'eval_server_runtime', 'execute_luau',
-      'find_and_replace_in_scripts', 'get_asset_details', 'get_request_status', 'get_runtime_logs', 'get_script_source',
-      'grep_scripts', 'insert_script_lines', 'multiplayer_playtest', 'search_assets', 'set_script_source',
-      'simulate_keyboard_input', 'simulate_mouse_input', 'solo_playtest', 'upload_asset',
-    ]);
-    // Calls that outlast the response budget resolve to a pending ticket, not a result.
-    const evalDeclaration = searchTools(catalog, 'eval_server_runtime');
-    expect(evalDeclaration).toContain('ok: true;');
-    expect(evalDeclaration).toContain('state: "pending";');
-    expect(searchTools(catalog, 'get_runtime_logs')).toContain('level: "OUT" | "WARN" | "ERR" | "INFO";');
-    expect(searchTools(catalog, 'get_script_source')).toMatch(/revision\?: string;[\s\S]*source: string;\n\}>;/);
-    expect(searchTools(catalog, 'get_place_info')).toContain('Promise<any>');
-  });
-
-  test('runs independent calls in parallel up to the cap', async () => {
+  test('executeToolCode runs a gather batch against the tools in parallel', async () => {
     let inFlight = 0;
     let maxInFlight = 0;
-    let total = 0;
     const { client, close } = await connect(async () => {
-      total++;
       inFlight++;
       maxInFlight = Math.max(maxInFlight, inFlight);
       await new Promise((resolve) => setTimeout(resolve, 5));
@@ -178,22 +290,21 @@ describe('code mode', () => {
       return { content: [{ type: 'text', text: JSON.stringify({ placeId: 1 }) }] };
     }, true);
     try {
-      const result = await client.callTool({ name: 'execute', arguments: { code: 'const r = await Promise.all(Array.from({ length: 40 }, () => studio.get_place_info({}))); return r.length;' } });
-      expect(text(result)).toBe('40');
-      expect(total).toBe(40);
-      expect(maxInFlight).toBe(CODE_MODE_MAX_PARALLEL_CALLS);
+      const result = await client.callTool({ name: 'executeToolCode', arguments: { code: 'rs = gather([studio.get_place_info.defer() for i in range(40)])\nresult = len(rs)' } });
+      expect(text(result)).toBe('Execution completed successfully.\nReturn value: 40');
+      expect(maxInFlight).toBe(16);
     } finally {
       await close();
     }
   });
 
-  test('Promise.allSettled keeps results when one parallel call fails', async () => {
-    const { client, close } = await connect(async (_tools, name) => (name === 'get_script_source'
-      ? { content: [{ type: 'text', text: JSON.stringify({ error: 'missing' }) }], isError: true }
-      : { content: [{ type: 'text', text: JSON.stringify({ placeId: 1 }) }] }), true);
+  test('tool binding level lists one file per tool', async () => {
+    const { client, close } = await connect(async () => ({ content: [] }), true, { codeModeBindingLevel: 'tool' });
     try {
-      const result = await client.callTool({ name: 'execute', arguments: { code: 'const r = await Promise.allSettled([studio.get_place_info({}), studio.get_script_source({ instancePath: "game.X" })]); return r.map(x => x.status);' } });
-      expect(text(result)).toBe('["fulfilled","rejected"]');
+      const files = text(await client.callTool({ name: 'listToolFiles', arguments: {} }));
+      expect(files).toContain('    get_script_source.pyi');
+      const file = text(await client.callTool({ name: 'readToolFile', arguments: { fileName: 'servers/studio/get_script_source.pyi' } }));
+      expect(file.match(/^def /gm)).toHaveLength(1);
     } finally {
       await close();
     }

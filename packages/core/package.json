@@ -10,9 +10,7 @@
   "types": "dist/index.d.ts",
   "dependencies": {
     "@anthropic-ai/sdk": "^1.21.0",
-    "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
     "fzstd": "^0.1.1",
-    "quickjs-emscripten-core": "^0.32.0",
     "saxes": "^6.0.0"
   },
   "scripts": {

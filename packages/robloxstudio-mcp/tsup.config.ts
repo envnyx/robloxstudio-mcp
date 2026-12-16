@@ -17,5 +17,7 @@ export default defineConfig({
     const assetsDir = join('dist', 'assets');
     mkdirSync(assetsDir, { recursive: true });
     copyFileSync(join('..', 'core', 'assets', 'Baseplate.rbxl'), join(assetsDir, 'Baseplate.rbxl'));
+    // Code mode's Starlark sandbox (Bifrost), loaded from dist/assets at runtime.
+    copyFileSync(join('..', 'core', 'assets', 'codemode-starlark.wasm.gz'), join(assetsDir, 'codemode-starlark.wasm.gz'));
   },
 });
