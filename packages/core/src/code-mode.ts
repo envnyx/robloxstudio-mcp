@@ -1,16 +1,24 @@
-// Code Mode: expose the whole tool catalog through two tools, `search` and
-// `execute`, instead of one MCP tool per Studio operation. The model searches
-// for the TypeScript signatures it needs, then writes JavaScript that calls
-// `studio.<tool>(input)` and returns only what matters. Design follows
-// Cloudflare's "Code Mode" (https://blog.cloudflare.com/code-mode/) and its
-// two-tool search/execute server (https://blog.cloudflare.com/code-mode-mcp/).
-import {
-  newQuickJSWASMModuleFromVariant,
-  type QuickJSDeferredPromise,
-  type QuickJSHandle,
-} from 'quickjs-emscripten-core';
+// Code Mode: expose the whole Studio tool catalog through four meta-tools
+// instead of one MCP tool per Studio operation, following Bifrost's Code Mode
+// (https://docs.getbifrost.ai/mcp/code-mode):
+//
+//   listToolFiles  -> the virtual .pyi files (servers/studio.pyi)
+//   readToolFile   -> compact Python signatures of the Studio tools
+//   getToolDocs    -> full documentation of one tool, with its result shape
+//   executeToolCode-> Starlark (a Python subset) where studio.<tool>(param=value)
+//                     calls a tool synchronously
+//
+// The script runs in Bifrost's Starlark sandbox (canonical/starlark, built from
+// packages/core/codemode-starlark into WebAssembly), a fresh instance per call.
+// The model sees only print() output and the `result` variable. The text formats
+// below are ported from Bifrost core/mcp/codemode/starlark (Apache License 2.0,
+// commit efd25b6); see packages/core/codemode-starlark/LICENSE-bifrost.txt.
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import './vendor/wasm_exec.js';
 import { CODE_MODE_RESULT_SCHEMAS } from './code-mode-results.js';
-import { quickJSVariant } from './quickjs-variant.js';
 
 type JsonSchema = Record<string, unknown>;
 
@@ -20,343 +28,751 @@ export interface CodeModeTool {
   inputSchema: object;
 }
 
-/** Most tool calls one `execute` runs at once; the plugin admits at most 128 active requests. */
-export const CODE_MODE_MAX_PARALLEL_CALLS = 16;
+/** The one code mode server: every Studio tool is studio.<tool>(...) in a script. */
+export const CODE_MODE_SERVER = 'studio';
+/** One line about the server, shown in the listToolFiles catalogue (Bifrost's server description). */
+export const CODE_MODE_SERVER_DESCRIPTION = 'Roblox Studio: instances, scripts, playtests, runtime Luau, input, screenshots, assets and the Creator Store';
 
-export const CODE_MODE_INSTRUCTIONS = 'Code mode: Studio tools are not listed individually. Call search to get TypeScript signatures (several exact tool names separated by spaces return all of them in one call), then call execute with JavaScript that awaits studio.<tool_name>(input) and returns or console.logs only what you need. Batch: do a whole step in one execute. Chain dependent calls with await and run independent ones together with Promise.all (up to 16 run in parallel; Promise.allSettled keeps the other results when one fails). Use await sleep(ms) to wait, for example during a playtest. Tool names below are those studio methods.';
+export const CODE_MODE_TOOL_NAMES = ['listToolFiles', 'readToolFile', 'getToolDocs', 'executeToolCode'] as const;
+
+export const CODE_MODE_INSTRUCTIONS = `Code mode: Studio tools are not listed individually. They are the "${CODE_MODE_SERVER}" server, reached through code: listToolFiles -> readToolFile("servers/${CODE_MODE_SERVER}.pyi") for the Python signatures -> getToolDocs(server="${CODE_MODE_SERVER}", tool=...) when a signature is not enough (it also shows the result shape) -> executeToolCode with Starlark (a Python subset) that calls ${CODE_MODE_SERVER}.<tool>(param=value) synchronously. Do a whole step in one executeToolCode: chain calls, loop, filter, and assign only what you need to result or print() it. Run independent calls together with rs = gather([${CODE_MODE_SERVER}.<tool>.defer(param=value), ...]) (up to 16 at once, results in order). A failed call returns an error value (hasattr(r, "error")); sleep(seconds) waits, for example during a playtest. Tool names below are ${CODE_MODE_SERVER} methods.`;
 
 export function codeModeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return /^(1|true|yes)$/i.test(env.ROBLOX_MCP_CODE_MODE ?? '');
 }
 
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+export type CodeModeBindingLevel = 'server' | 'tool';
 
-function docComment(text: unknown, indent: string): string {
-  return typeof text === 'string' && text ? `${indent}/** ${text.replace(/\*\//g, '*\\/')} */\n` : '';
+/** Bifrost's code_mode_binding_level: one .pyi per server (default) or per tool. */
+export function codeModeBindingLevel(env: NodeJS.ProcessEnv = process.env): CodeModeBindingLevel {
+  return /^tool$/i.test(env.ROBLOX_MCP_CODE_MODE_BINDING_LEVEL?.trim() ?? '') ? 'tool' : 'server';
 }
 
-/** Renders the subset of JSON Schema the tool catalog uses as a TypeScript type. */
-export function schemaToTs(schema: unknown, indent = ''): string {
-  if (!schema || typeof schema !== 'object') return 'unknown';
-  const s = schema as JsonSchema;
-  if (Array.isArray(s.enum)) return s.enum.map((value) => JSON.stringify(value)).join(' | ');
-  if ('const' in s) return JSON.stringify(s.const);
-  const union = (s.anyOf ?? s.oneOf) as unknown[] | undefined;
-  if (Array.isArray(union)) return union.map((branch) => schemaToTs(branch, indent)).join(' | ');
-  if (Array.isArray(s.type)) return s.type.map((type) => schemaToTs({ ...s, type }, indent)).join(' | ');
+/** Per-execution budgets, Bifrost's code_mode_limits. A missing field uses its default. */
+export interface CodeModeLimits {
+  max_source_bytes?: number;
+  max_steps?: number;
+  max_memory_bytes?: number;
+  max_log_bytes?: number;
+  max_tool_calls?: number;
+  max_value_bytes?: number;
+  max_nesting_depth?: number;
+}
 
-  switch (s.type) {
-    case 'string': return 'string';
-    case 'number':
-    case 'integer': return 'number';
-    case 'boolean': return 'boolean';
-    case 'null': return 'null';
-    case 'array': {
-      const item = schemaToTs(s.items, indent);
-      return /^[\w"]+$/.test(item) ? `${item}[]` : `Array<${item}>`;
+export const CODE_MODE_DEFAULT_LIMITS: Required<CodeModeLimits> = {
+  max_source_bytes: 64 << 10,
+  max_steps: 1_000_000,
+  max_memory_bytes: 64 << 20,
+  max_log_bytes: 64 << 10,
+  max_tool_calls: 250,
+  max_value_bytes: 1 << 20,
+  max_nesting_depth: 64,
+};
+
+/** Reads ROBLOX_MCP_CODE_MODE_LIMITS, a JSON object with code_mode_limits keys. */
+export function codeModeLimits(env: NodeJS.ProcessEnv = process.env): CodeModeLimits {
+  const raw = env.ROBLOX_MCP_CODE_MODE_LIMITS?.trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('expected a JSON object');
+    const limits: CodeModeLimits = {};
+    for (const key of Object.keys(CODE_MODE_DEFAULT_LIMITS) as Array<keyof CodeModeLimits>) {
+      const value = (parsed as Record<string, unknown>)[key];
+      if (value === undefined) continue;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) throw new Error(`${key} must be a positive integer`);
+      limits[key] = value;
+    }
+    return limits;
+  } catch (error) {
+    console.error(`[code-mode] ignoring ROBLOX_MCP_CODE_MODE_LIMITS: ${error instanceof Error ? error.message : String(error)}`);
+    return {};
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Schema -> Python types (Bifrost utils.go: jsonSchemaToPython and friends)
+// ---------------------------------------------------------------------------
+
+const isSchema = (value: unknown): value is JsonSchema => !!value && typeof value === 'object' && !Array.isArray(value);
+
+function appendUnique(list: string[], ...values: string[]): string[] {
+  for (const value of values) if (!list.includes(value)) list.push(value);
+  return list;
+}
+
+/** A JSON value as a Python literal Literal[...] can hold, or undefined. */
+function pythonLiteral(value: unknown): string | undefined {
+  if (value === null) return 'None';
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'boolean') return value ? 'True' : 'False';
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
+function literalValues(schema: JsonSchema): string[] | undefined {
+  let values: string[] | undefined;
+  if ('enum' in schema) {
+    if (!Array.isArray(schema.enum) || schema.enum.length === 0) return undefined;
+    values = [];
+    for (const entry of schema.enum) {
+      const literal = pythonLiteral(entry);
+      if (literal === undefined) return undefined;
+      appendUnique(values, literal);
     }
   }
-  const properties = s.properties as Record<string, unknown> | undefined;
-  if (!properties || Object.keys(properties).length === 0) {
-    return s.type === 'object' || s.additionalProperties !== undefined ? 'Record<string, unknown>' : 'unknown';
-  }
-  const required = new Set(Array.isArray(s.required) ? s.required : []);
-  const inner = `${indent}  `;
-  const fields = Object.entries(properties).map(([name, child]) => {
-    const key = IDENTIFIER.test(name) ? name : JSON.stringify(name);
-    const optional = required.has(name) ? '' : '?';
-    return `${docComment((child as JsonSchema | undefined)?.description, inner)}${inner}${key}${optional}: ${schemaToTs(child, inner)};`;
-  });
-  return `{\n${fields.join('\n')}\n${indent}}`;
+  if (!('const' in schema)) return values;
+  const literal = pythonLiteral(schema.const);
+  if (literal === undefined || (values && !values.includes(literal))) return undefined;
+  return [literal];
 }
 
-export function toolDeclaration(tool: CodeModeTool): string {
-  const resultSchema = CODE_MODE_RESULT_SCHEMAS[tool.name];
-  const result = resultSchema ? schemaToTs(resultSchema) : 'any';
-  return `${docComment(tool.description, '')}${tool.name}(input: ${schemaToTs(tool.inputSchema)}): Promise<${result}>;`;
+function schemaList(value: unknown): { members: JsonSchema[]; acceptsAnything: boolean; matchesNothing: boolean } {
+  const result = { members: [] as JsonSchema[], acceptsAnything: false, matchesNothing: false };
+  if (!Array.isArray(value)) return result;
+  for (const item of value) {
+    if (typeof item === 'boolean') {
+      result.acceptsAnything ||= item;
+      result.matchesNothing ||= !item;
+      continue;
+    }
+    if (!isSchema(item)) continue;
+    if (Object.keys(item).length === 1 && isSchema(item.not) && Object.keys(item.not).length === 0) {
+      result.matchesNothing = true;
+      continue;
+    }
+    result.members.push(item);
+  }
+  return result;
 }
 
-/** Keyword search over tool names and descriptions; an empty query lists every tool. */
-export function searchTools(tools: readonly CodeModeTool[], query: string, limit = 8): string {
-  const terms = query.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-  if (terms.length === 0) {
-    return tools.map((tool) => `${tool.name}: ${tool.description}`).join('\n');
+function unionToPython(schema: JsonSchema): string | undefined {
+  const keyword = ['anyOf', 'oneOf'].find((key) => key in schema);
+  if (!keyword) return undefined;
+  const { members, acceptsAnything } = schemaList(schema[keyword]);
+  if (acceptsAnything) return 'Any';
+  if (members.length === 0) return undefined;
+  let literals: string[] | undefined = [];
+  for (const member of members) {
+    const values = literalValues(member);
+    if (!values) { literals = undefined; break; }
+    appendUnique(literals, ...values);
   }
-  // Exact tool names (space, comma or | separated) return exactly those signatures, ignoring `limit`.
-  const words = query.split(/[\s,|]+/).filter(Boolean);
-  const byName = new Map(tools.map((tool) => [tool.name, tool]));
-  if (words.length > 0 && words.every((word) => byName.has(word))) {
-    const exact = [...new Set(words)].map((word) => byName.get(word)!);
-    return `declare const studio: {\n${exact.map(toolDeclaration).join('\n\n')}\n};`;
+  if (literals) return `Literal[${literals.join(', ')}]`;
+  const types: string[] = [];
+  for (const member of members) {
+    const rendered = schemaToPython(member);
+    if (rendered === 'Any') return 'Any';
+    appendUnique(types, rendered);
   }
-  const ranked = tools
-    .map((tool) => {
-      const name = tool.name.toLowerCase();
-      const description = tool.description.toLowerCase();
-      const score = terms.reduce((sum, term) =>
-        sum + (name.includes(term) ? 3 : 0) + (description.includes(term) ? 1 : 0), 0);
-      return { tool, score: score + (words.includes(tool.name) ? 100 : 0) };
-    })
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, Math.max(1, limit));
-  if (ranked.length === 0) return `No tools match "${query}". Call search with an empty query to list every tool.`;
-  return `declare const studio: {\n${ranked.map(({ tool }) => toolDeclaration(tool)).join('\n\n')}\n};`;
+  return types.join(' | ');
 }
 
-export interface CodeRunResult {
-  result?: unknown;
-  error?: string;
-  logs: string[];
+function allOfToPython(schema: JsonSchema): string | undefined {
+  if (!('allOf' in schema)) return undefined;
+  const { members, matchesNothing } = schemaList(schema.allOf);
+  if (matchesNothing) return 'Any';
+  if (members.length === 0) return undefined;
+  let literals: string[] = [];
+  let fixed = false;
+  let types: string[] = [];
+  const own = typeToPython(schema);
+  if (own !== 'Any') types.push(own);
+  for (const member of members) {
+    const values = literalValues(member);
+    if (values) {
+      if (!fixed) { literals = values; fixed = true; } else literals = literals.filter((value) => values.includes(value));
+      continue;
+    }
+    const rendered = schemaToPython(member);
+    if (rendered !== 'Any') appendUnique(types, rendered);
+  }
+  if (types.includes('int')) types = types.filter((type) => type !== 'float');
+  if (fixed) return literals.length > 0 ? `Literal[${literals.join(', ')}]` : 'Any';
+  if (types.length === 1) return types[0];
+  if (types.length > 1) return 'Any';
+  return undefined;
 }
 
-export interface RunCodeOptions {
-  /** Longest stretch the code may run without awaiting; defaults to CODE_MODE_MAX_SYNC_MS. */
-  maxSyncMs?: number;
-  /** Heap the sandbox may allocate; defaults to CODE_MODE_MEMORY_LIMIT_BYTES. */
-  memoryLimitBytes?: number;
+function pythonTypeName(typeName: unknown, schema: JsonSchema): string | undefined {
+  switch (typeName) {
+    case 'string': return 'str';
+    case 'number': return 'float';
+    case 'integer': return 'int';
+    case 'boolean': return 'bool';
+    case 'array': return `list[${isSchema(schema.items) ? schemaToPython(schema.items) : 'Any'}]`;
+    case 'object': return 'dict';
+    case 'null': return 'None';
+  }
+  return undefined;
 }
 
-/** Longest stretch code may run without awaiting, so a busy loop cannot stall the server. */
-export const CODE_MODE_MAX_SYNC_MS = 10_000;
-/** Heap one `execute` call may allocate inside the sandbox. */
-export const CODE_MODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
-// QuickJS checks this limit itself; larger values let deep recursion overflow
-// the host's native stack first (measured: 512 KiB overflows, 256 KiB does not).
-const MAX_STACK_BYTES = 192 * 1024;
-
-function errorText(error: unknown): string {
-  if (error instanceof Error) return `${error.name}: ${error.message}`;
-  if (error && typeof error === 'object' && 'message' in error) {
-    const { name, message } = error as { name?: unknown; message?: unknown };
-    return `${typeof name === 'string' ? name : 'Error'}: ${String(message)}`;
+function typeToPython(schema: JsonSchema): string {
+  if (typeof schema.type === 'string') return pythonTypeName(schema.type, schema) ?? 'Any';
+  if (Array.isArray(schema.type)) {
+    const names: string[] = [];
+    for (const type of schema.type) {
+      const name = pythonTypeName(type, schema);
+      if (!name) return 'Any';
+      appendUnique(names, name);
+    }
+    if (names.length > 0) return names.join(' | ');
   }
-  if (typeof error === 'string') return error;
-  try {
-    return JSON.stringify(error) ?? String(error);
-  } catch {
-    return String(error);
-  }
+  return 'Any';
 }
 
-// Runs inside the sandbox before the model's code. It captures the host
-// bridge functions, removes them from the global scope, and defines the
-// `studio`, `console`, `sleep` and `setTimeout` globals the model sees.
-function prelude(toolNames: ReadonlySet<string>): string {
-  return `(() => {
-  const hostCall = globalThis.__mcpCall, hostLog = globalThis.__mcpLog, hostSleep = globalThis.__mcpSleep;
-  delete globalThis.__mcpCall; delete globalThis.__mcpLog; delete globalThis.__mcpSleep;
-  const format = (value) => {
-    if (typeof value === 'string') return value;
-    if (value instanceof Error) return value.name + ': ' + value.message;
-    try { const text = JSON.stringify(value); return text === undefined ? String(value) : text; } catch { return String(value); }
-  };
-  const log = (...values) => { hostLog(values.map(format).join(' ')); };
-  const studio = Object.create(null);
-  for (const name of ${JSON.stringify([...toolNames])}) {
-    studio[name] = (input = {}) => hostCall(name, JSON.stringify(input) ?? 'null')
-      .then((text) => (text === undefined ? undefined : JSON.parse(text)));
+/** Renders a JSON Schema as a Python type: str, int, list[str], Literal["a", "b"], dict, str | None ... */
+export function schemaToPython(schema: unknown): string {
+  if (typeof schema === 'boolean') return 'Any';
+  if (!isSchema(schema)) return 'Any';
+  const values = literalValues(schema);
+  if (values) return `Literal[${values.join(', ')}]`;
+  return unionToPython(schema) ?? allOfToPython(schema) ?? typeToPython(schema);
+}
+
+interface ParameterInfo { name: string; type: string; required: boolean; description?: string }
+
+function parameters(inputSchema: unknown): ParameterInfo[] {
+  if (!isSchema(inputSchema) || !isSchema(inputSchema.properties)) return [];
+  const required = new Set(Array.isArray(inputSchema.required) ? inputSchema.required : []);
+  const result: ParameterInfo[] = [];
+  for (const [name, property] of Object.entries(inputSchema.properties)) {
+    if (property === false || (property !== true && !isSchema(property))) continue;
+    result.push({
+      name,
+      type: schemaToPython(property),
+      required: required.has(name),
+      description: isSchema(property) && typeof property.description === 'string' && property.description ? property.description : undefined,
+    });
   }
-  const sleep = (ms) => hostSleep(Number(ms) || 0);
-  const cancelled = new Set();
-  let nextTimer = 1;
-  globalThis.studio = Object.freeze(studio);
-  globalThis.console = Object.freeze({ log, info: log, warn: log, error: log });
-  globalThis.sleep = sleep;
-  globalThis.setTimeout = (fn, ms, ...args) => {
-    const id = nextTimer++;
-    sleep(ms).then(() => { if (!cancelled.delete(id) && typeof fn === 'function') fn(...args); });
-    return id;
-  };
-  globalThis.clearTimeout = (id) => { cancelled.add(id); };
-})();`;
+  return result;
+}
+
+/** Python parameters: required first, then optional with "= None", alphabetical within each group. */
+export function formatPythonParams(inputSchema: unknown): string {
+  const params = parameters(inputSchema);
+  const byName = (a: ParameterInfo, b: ParameterInfo) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  return [
+    ...params.filter((param) => param.required).sort(byName).map((param) => `${param.name}: ${param.type}`),
+    ...params.filter((param) => !param.required).sort(byName).map((param) => `${param.name}: ${param.type} = None`),
+  ].join(', ');
+}
+
+// ---------------------------------------------------------------------------
+// The virtual file system and the three discovery tools
+// ---------------------------------------------------------------------------
+
+export interface CodeModeCatalog {
+  tools: readonly CodeModeTool[];
+  bindingLevel: CodeModeBindingLevel;
+  /** Usage rules the server publishes; shown as a comment block in every stub. */
+  instructions?: string;
+}
+
+export interface CodeModeText { text: string; isError?: boolean }
+
+const MAX_INSTRUCTIONS_BYTES = 4096;
+
+/** Bifrost's InstructionsCommentBlock: server instructions as # comment lines. */
+function instructionsComment(instructions: string | undefined): string {
+  if (!instructions) return '';
+  let text = instructions.replace(/\r\n?/g, '\n');
+  let omitted = 0;
+  const bytes = Buffer.byteLength(text);
+  if (bytes > MAX_INSTRUCTIONS_BYTES) {
+    text = Buffer.from(text).subarray(0, MAX_INSTRUCTIONS_BYTES).toString('utf8').replace(/�+$/, '');
+    omitted = bytes - Buffer.byteLength(text);
+  }
+  const lines = ['# ---- server instructions ----'];
+  for (const line of text.split('\n')) lines.push(line ? `# ${line}` : '#');
+  if (omitted > 0) lines.push(`# [truncated: ${omitted} bytes omitted]`);
+  lines.push('# ---- end server instructions ----');
+  return `${lines.join('\n')}\n`;
+}
+
+export function listToolFilesDescription(catalog: CodeModeCatalog): string {
+  const trigger = 'Those tools are not in your tool list, so call this first whenever a request may need Roblox Studio, '
+    + 'and before telling the user something is unavailable. ';
+  const description = catalog.bindingLevel === 'server'
+    ? `Code mode, step 1 of 4. Lists the connected MCP servers whose tools are reachable only through code mode. ${trigger}`
+      + 'Returns one file per server: servers/<server>.pyi. Next: readToolFile on the server you need.'
+    : `Code mode, step 1 of 4. Lists the tools of the connected MCP servers that are reachable only through code mode. ${trigger}`
+      + 'Returns one file per tool: servers/<server>/<tool>.pyi, where <tool> is the exact name to call. Next: readToolFile on the tool you need.';
+  return `${description}\n\nServers available through code mode:\n- ${CODE_MODE_SERVER}: ${CODE_MODE_SERVER_DESCRIPTION}`;
+}
+
+export function listToolFiles(catalog: CodeModeCatalog): string {
+  const header = ['# Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode'];
+  const tree = ['servers/'];
+  if (catalog.bindingLevel === 'server') {
+    header.push('# Read the server .pyi file before executeToolCode to confirm exact tool names and parameters.');
+    tree.push(`  ${CODE_MODE_SERVER}.pyi`);
+  } else {
+    header.push(
+      '# Filenames below use the exact canonical tool identifiers available in executeToolCode.',
+      '# Still call readToolFile before executeToolCode to confirm parameters and return shape.',
+    );
+    tree.push(`  ${CODE_MODE_SERVER}/`);
+    for (const name of catalog.tools.map((tool) => tool.name).sort()) tree.push(`    ${name}.pyi`);
+  }
+  if (catalog.instructions) {
+    header.push(`# Servers with their own usage instructions: ${CODE_MODE_SERVER}. Read their .pyi before calling their tools.`);
+  }
+  return [...header, '', ...tree].join('\n');
 }
 
 /**
- * Runs model-written JavaScript in a QuickJS (WebAssembly) sandbox with only
- * `studio`, `console`, `sleep` and `setTimeout` in scope. Accepts either a
- * function body (`return await studio.x({})`) or an async arrow/function
- * expression, the shape Cloudflare's execute tool takes.
- *
- * The sandbox has no access to Node, the file system, the network or the
- * server's environment: tool calls cross the boundary as JSON strings. Each
- * run gets its own WebAssembly instance (about 3 ms to create), so a run that
- * fails badly cannot affect another. A run stops at `timeoutMs`, and any
- * stretch without an `await` stops at `maxSyncMs`, so a busy loop cannot hold
- * the server's event loop. When the run ends, `signal` is aborted so tool
- * calls still in flight can stop.
+ * Resolves the spellings a model uses for a file: servers/studio.pyi, studio.pyi,
+ * studio, servers/studio/<tool>.pyi, studio/<tool>, studio.<tool>, with or
+ * without a leading ./ or /. Returns undefined for a path that names no server.
  */
-export async function runCode(
-  code: string,
-  call: (name: string, input: unknown, signal: AbortSignal) => Promise<unknown>,
-  toolNames: ReadonlySet<string>,
-  timeoutMs: number,
-  options: RunCodeOptions = {},
-): Promise<CodeRunResult> {
-  const maxSyncMs = options.maxSyncMs ?? CODE_MODE_MAX_SYNC_MS;
-  const logs: string[] = [];
-  const abort = new AbortController();
-  const pending = new Set<QuickJSDeferredPromise>();
-  const timers = new Set<NodeJS.Timeout>();
-  // The time limit covers the caller's code, not loading the sandbox, which can
-  // be slow the first time a process compiles the WebAssembly module.
-  let deadline = Number.POSITIVE_INFINITY;
-  let sliceStart = Date.now();
-  let interruptReason: string | undefined;
-  let closed = false;
-  let fail: (message: string) => void = () => {};
-  const failed = new Promise<{ fatal: string }>((resolve) => { fail = (message) => resolve({ fatal: message }); });
+export function parseToolFilePath(fileName: string): { server: string; tool?: string } | undefined {
+  let base = fileName.trim().replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\(\)$/, '');
+  if (base.includes('..')) return undefined;
+  base = base.replace(/^servers\//i, '').replace(/\.pyi?$/i, '');
+  const parts = base.split('/');
+  if (parts.length === 2 && parts[0] && parts[1]) return { server: parts[0], tool: parts[1] };
+  if (parts.length !== 1 || !parts[0]) return undefined;
+  const dot = base.indexOf('.');
+  if (dot > 0 && dot < base.length - 1) return { server: base.slice(0, dot), tool: base.slice(dot + 1) };
+  return { server: base };
+}
 
-  const module = await newQuickJSWASMModuleFromVariant(quickJSVariant);
-  const runtime = module.newRuntime();
-  runtime.setMemoryLimit(options.memoryLimitBytes ?? CODE_MODE_MEMORY_LIMIT_BYTES);
-  runtime.setMaxStackSize(MAX_STACK_BYTES);
-  runtime.setInterruptHandler(() => {
-    const now = Date.now();
-    if (now >= deadline) interruptReason = `Code timed out after ${timeoutMs} ms.`;
-    else if (now - sliceStart > maxSyncMs) {
-      interruptReason = `Code ran for ${maxSyncMs} ms without awaiting; split the work or await between steps.`;
+function findTool(tools: readonly CodeModeTool[], requested: string): CodeModeTool | undefined {
+  let name = requested.trim().replace(/\(\)$/, '').replace(/\.pyi?$/i, '');
+  name = name.slice(name.lastIndexOf('/') + 1);
+  if (name.toLowerCase().startsWith(`${CODE_MODE_SERVER}.`)) name = name.slice(CODE_MODE_SERVER.length + 1);
+  const wanted = name.toLowerCase().replace(/-/g, '_');
+  return tools.find((tool) => tool.name.toLowerCase() === wanted);
+}
+
+function shortDescription(description: string): string {
+  const sentence = description.indexOf('. ');
+  if (sentence > 0 && sentence < 80) return description.slice(0, sentence + 1);
+  if (description.length > 80) return `${description.slice(0, 77)}...`;
+  return description;
+}
+
+/** Bifrost's generateCompactSignatures: one def line per tool. */
+export function compactSignatures(tools: readonly CodeModeTool[], toolLevel: boolean, instructions?: string): string {
+  const lines = [
+    toolLevel && tools.length === 1 ? `# ${CODE_MODE_SERVER}.${tools[0].name} tool` : `# ${CODE_MODE_SERVER} server tools`,
+    `# Usage: ${CODE_MODE_SERVER}.tool_name(param=value)`,
+    '# The def names below are the exact callable names to use in executeToolCode.',
+    '# Read this file before executeToolCode to confirm parameters and return shape.',
+    '# Results: the decoded JSON when the server sends JSON (a dict or list, or a number, bool or None), otherwise a str.',
+    '# json.decode(s) parses a str that holds JSON; plain text raises.',
+    '# A call that fails returns an error value: check hasattr(r, "error"); r.error holds the message, and fail(r.error) stops the run.',
+    `# Parallel: rs = gather([${CODE_MODE_SERVER}.tool_a.defer(param=value), ...]) runs up to 16 calls at once; results come back in order.`,
+    `# For detailed docs, including the result shape where known: use getToolDocs(server="${CODE_MODE_SERVER}", tool="tool_name")`,
+    '# Note: Descriptions may be truncated. Use getToolDocs for full details.',
+  ];
+  let text = `${lines.join('\n')}\n`;
+  const comment = instructionsComment(instructions);
+  if (comment) text += `#\n${comment}`;
+  text += '\n';
+  for (const tool of tools) {
+    const params = formatPythonParams(tool.inputSchema);
+    const description = tool.description ? shortDescription(tool.description) : '';
+    text += description ? `def ${tool.name}(${params}) -> dict:  # ${description}\n` : `def ${tool.name}(${params}) -> dict\n`;
+  }
+  return text;
+}
+
+export function readToolFile(catalog: CodeModeCatalog, fileName: string, startLine?: number, endLine?: number): CodeModeText {
+  const parsed = parseToolFilePath(fileName);
+  const pattern = catalog.bindingLevel === 'server' ? 'servers/<server>.pyi' : 'servers/<server>/<tool>.pyi';
+  if (!parsed || parsed.server.toLowerCase() !== CODE_MODE_SERVER) {
+    return {
+      text: `No server found matching '${parsed?.server ?? fileName}'. Available servers: ${CODE_MODE_SERVER}\nUse ${pattern} as listed by listToolFiles.\n`,
+      isError: true,
+    };
+  }
+  let tools: readonly CodeModeTool[] = catalog.tools;
+  if (parsed.tool) {
+    const tool = findTool(catalog.tools, parsed.tool);
+    if (!tool) {
+      const available = catalog.tools.map((entry) => `  - servers/${CODE_MODE_SERVER}/${entry.name}.pyi`).join('\n');
+      return { text: `Tool '${parsed.tool}' not found in server '${CODE_MODE_SERVER}'. Available tools in this server are:\n${available}\n`, isError: true };
     }
-    return interruptReason !== undefined;
-  });
-  const context = runtime.newContext();
+    tools = [tool];
+  }
+  let content = compactSignatures(tools, parsed.tool !== undefined, catalog.instructions);
+  content = `# Total lines: ${content.split('\n').length + 1} (this is the complete file, no need to paginate)\n${content}`;
+  if (startLine === undefined && endLine === undefined) return { text: content };
+  const lines = content.split('\n');
+  const total = lines.length;
+  const clamp = (value: number) => Math.min(Math.max(Math.trunc(value), 1), total);
+  const start = clamp(startLine ?? 1);
+  const end = Math.max(clamp(endLine ?? total), start);
+  return { text: lines.slice(start - 1, end).join('\n') };
+}
 
-  const describe = (handle: QuickJSHandle): string => {
-    if (interruptReason) return interruptReason;
-    try {
-      return errorText(context.dump(handle));
-    } catch {
-      return 'Error: the sandbox stopped unexpectedly.';
-    }
-  };
-  const hostFailure = (error: unknown) => `Error: the sandbox stopped: ${errorText(error)}`;
-
-  // Runs queued promise callbacks inside the sandbox. Uncatchable errors
-  // (interrupts, out of memory) surface here and end the run.
-  const pumpJobs = () => {
-    sliceStart = Date.now();
-    const jobs = runtime.executePendingJobs();
-    if (jobs.error) {
-      const message = describe(jobs.error);
-      jobs.error.dispose();
-      fail(message);
-    }
-  };
-
-  // Host callbacks re-enter the sandbox; a failure there ends the run instead
-  // of escaping as an unhandled rejection.
-  const settle = (deferred: QuickJSDeferredPromise, apply: () => void) => {
-    pending.delete(deferred);
-    if (closed) return;
-    try {
-      apply();
-      deferred.dispose();
-      pumpJobs();
-    } catch (error) {
-      fail(hostFailure(error));
-    }
-  };
-
-  const newDeferred = () => {
-    const deferred = context.newPromise();
-    pending.add(deferred);
-    return deferred;
-  };
-
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    context.newFunction('__mcpCall', (nameHandle, inputHandle) => {
-      const name = context.getString(nameHandle);
-      const inputText = context.getString(inputHandle);
-      const deferred = newDeferred();
-      Promise.resolve()
-        .then(() => {
-          if (!toolNames.has(name)) throw new Error(`Unknown tool: ${name}`);
-          return call(name, JSON.parse(inputText) as unknown, abort.signal);
-        })
-        .then((value) => (value === undefined ? undefined : JSON.stringify(value)))
-        .then(
-          (text) => settle(deferred, () => {
-            if (text === undefined) deferred.resolve();
-            else context.newString(text).consume((handle) => deferred.resolve(handle));
-          }),
-          (error: unknown) => settle(deferred, () => {
-            const shape = error instanceof Error
-              ? { name: error.name, message: error.message }
-              : { name: 'Error', message: errorText(error) };
-            context.newError(shape).consume((handle) => deferred.reject(handle));
-          }),
-        );
-      return deferred.handle;
-    }).consume((fn) => context.setProp(context.global, '__mcpCall', fn));
-
-    context.newFunction('__mcpLog', (lineHandle) => {
-      logs.push(context.getString(lineHandle));
-    }).consume((fn) => context.setProp(context.global, '__mcpLog', fn));
-
-    context.newFunction('__mcpSleep', (msHandle) => {
-      const ms = Math.max(0, Math.min(context.getNumber(msHandle), deadline - Date.now()));
-      const deferred = newDeferred();
-      const sleepTimer = setTimeout(() => {
-        timers.delete(sleepTimer);
-        settle(deferred, () => deferred.resolve());
-      }, ms);
-      timers.add(sleepTimer);
-      return deferred.handle;
-    }).consume((fn) => context.setProp(context.global, '__mcpSleep', fn));
-
-    const setup = context.evalCode(prelude(toolNames), 'code-mode-prelude.js');
-    if (setup.error) {
-      const message = describe(setup.error);
-      setup.error.dispose();
-      return { error: message, logs };
-    }
-    setup.value.dispose();
-
-    const source = /^\s*async\b/.test(code) ? `(${code})()` : `(async () => {\n${code}\n})()`;
-    deadline = Date.now() + timeoutMs;
-    sliceStart = Date.now();
-    const evaluated = context.evalCode(source, 'code-mode.js');
-    if (evaluated.error) {
-      const message = describe(evaluated.error);
-      evaluated.error.dispose();
-      return { error: message, logs };
-    }
-    const settled = context.resolvePromise(evaluated.value);
-    evaluated.value.dispose();
-    pumpJobs();
-
-    const timeout = new Promise<{ fatal: string }>((resolve) => {
-      timer = setTimeout(() => resolve({ fatal: `Code timed out after ${timeoutMs} ms.` }), Math.max(0, deadline - Date.now()));
-    });
-    const outcome = await Promise.race([settled, failed, timeout]);
-    if ('fatal' in outcome) return { error: outcome.fatal, logs };
-    if (outcome.error) {
-      const message = describe(outcome.error);
-      outcome.error.dispose();
-      return { error: message, logs };
-    }
-    const result: unknown = context.dump(outcome.value);
-    outcome.value.dispose();
-    return { result, logs };
-  } catch (error) {
-    // The sandbox itself failed (for example the host stack ran out inside WebAssembly).
-    return { error: hostFailure(error), logs };
-  } finally {
-    clearTimeout(timer);
-    closed = true;
-    abort.abort(new Error('Code mode run ended.'));
-    for (const pendingTimer of timers) clearTimeout(pendingTimer);
-    for (const deferred of pending) {
-      try { deferred.dispose(); } catch { /* the instance is discarded below */ }
-    }
-    pending.clear();
-    try {
-      context.dispose();
-      runtime.dispose();
-    } catch {
-      // After out-of-memory or a host stack overflow QuickJS may refuse to free
-      // cleanly. This run's WebAssembly instance is dropped either way.
+/** The result schema as indented lines of a Python-style shape, with field comments. */
+function resultShapeLines(schema: unknown, indent: string, depth = 0): string[] {
+  if (!isSchema(schema) || depth > 6) return [`${indent}${schemaToPython(schema)}`];
+  const union = (schema.anyOf ?? schema.oneOf) as unknown;
+  if (Array.isArray(union) && !literalValues(schema)) {
+    const members = union.filter(isSchema);
+    if (members.some((member) => literalValues(member) === undefined)) {
+      return [`${indent}One of:`, ...members.flatMap((member, index) => {
+        const lines = resultShapeLines(member, `${indent}  `, depth + 1);
+        lines[0] = `${indent}${index + 1}. ${lines[0].trimStart()}`;
+        return lines;
+      })];
     }
   }
+  if (schema.type === 'object' && isSchema(schema.properties) && Object.keys(schema.properties).length > 0) {
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const lines = [`${indent}dict with keys:`];
+    for (const [key, child] of Object.entries(schema.properties)) {
+      const description = isSchema(child) && typeof child.description === 'string' ? child.description : '';
+      const optional = required.has(key) ? '' : ', optional';
+      const nested = isSchema(child) && (
+        (child.type === 'object' && isSchema(child.properties))
+        || (child.type === 'array' && isSchema(child.items) && child.items.type === 'object' && isSchema(child.items.properties))
+      );
+      if (nested && child.type === 'array') {
+        lines.push(`${indent}  ${JSON.stringify(key)} (list${optional})${description ? `: ${description}` : ''}, each item:`);
+        lines.push(...resultShapeLines(child.items, `${indent}    `, depth + 1));
+      } else if (nested) {
+        lines.push(`${indent}  ${JSON.stringify(key)} (dict${optional})${description ? `: ${description}` : ''}:`);
+        lines.push(...resultShapeLines(child, `${indent}    `, depth + 1).slice(1));
+      } else {
+        lines.push(`${indent}  ${JSON.stringify(key)} (${schemaToPython(child)}${optional})${description ? `: ${description}` : ''}`);
+      }
+    }
+    return lines;
+  }
+  return [`${indent}${schemaToPython(schema)}`];
+}
+
+function exampleParams(inputSchema: unknown): string {
+  const params = parameters(inputSchema);
+  const first = params.find((param) => param.required) ?? params[0];
+  return first ? `${first.name}="..."` : '';
+}
+
+/** Bifrost's generateTypeDefinitions for one tool, with this server's known result shapes. */
+export function toolDocumentation(tool: CodeModeTool, instructions?: string): string {
+  const rule = '# ============================================================================';
+  const lines = [
+    rule,
+    `# Documentation for ${CODE_MODE_SERVER}.${tool.name} tool`,
+    rule,
+    '#',
+    '# This file contains Python documentation for a specific tool on this MCP server.',
+    '#',
+    '# USAGE INSTRUCTIONS:',
+    `# Call tools using: result = ${CODE_MODE_SERVER}.tool_name(param=value)`,
+    '# No async/await needed - calls are synchronous.',
+    `# Run independent calls at once: rs = gather([${CODE_MODE_SERVER}.tool_name.defer(param=value), ...])`,
+    '# (up to 16 in parallel; results in the same order, failed ones as error values).',
+    '#',
+    '# CRITICAL - HANDLING RESPONSES:',
+    '# A tool returns the decoded JSON when the server sends JSON: a dict or list,',
+    '# or a number, bool or None. Any other text arrives as a str.',
+    '# 1. Check the shape, not the whole value: print(type(r)), and print(sorted(r.keys())) for a dict.',
+    '#    Printing a whole response puts all of it into your context.',
+    '# 2. dict: r["key"] or r.get("key", default), never r.key. list: r[0].',
+    '# 3. str holding JSON, often a field: data = json.decode(r["body"]); plain text raises.',
+    '#',
+    '# FAILED CALLS:',
+    '# A call that fails returns an error value, not a result: hasattr(r, "error") is True and',
+    '# r.error holds the message. Call fail(r.error) to stop the run, or skip it and carry on.',
+    '#',
+    '# Common errors: key "x" not in dict, dict has no .x field or method, string index',
+    '# Fix: check type(r) first, then index the shape you actually got',
+  ];
+  let text = `${lines.join('\n')}\n`;
+  const comment = instructionsComment(instructions);
+  if (comment) text += `#\n${comment}`;
+  text += `${rule}\n\n`;
+
+  const params = parameters(tool.inputSchema).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  text += `def ${tool.name}(${formatPythonParams(tool.inputSchema)}) -> dict:\n    """\n`;
+  if (tool.description) text += `    ${tool.description}\n\n`;
+  if (params.length > 0) {
+    text += '    Args:\n';
+    for (const param of params) {
+      text += `        ${param.name} (${param.type}): ${param.description ?? `${param.name} parameter`} (${param.required ? 'required' : 'optional'})\n`;
+    }
+    text += '\n';
+  }
+  text += '    Returns:\n';
+  const resultSchema = CODE_MODE_RESULT_SCHEMAS[tool.name];
+  if (resultSchema) {
+    text += `${resultShapeLines(resultSchema, '        ').join('\n')}\n`;
+  } else {
+    text += '        The decoded JSON (usually a dict or list; a number, bool or None for a\n'
+      + '        bare value), or a str when the server\'s text is not JSON.\n'
+      + '        Check type(result) before indexing it.\n';
+  }
+  text += '\n    Example:\n';
+  text += `        result = ${CODE_MODE_SERVER}.${tool.name}(${exampleParams(tool.inputSchema)})\n`;
+  text += '        print(type(result))  # check the shape before indexing it\n';
+  text += '        value = result.get("key") if type(result) == "dict" else result\n';
+  text += '    """\n    ...\n\n';
+  return text;
+}
+
+export function getToolDocs(catalog: CodeModeCatalog, server: string, tool: string): CodeModeText {
+  const parsedServer = parseToolFilePath(server)?.server ?? server.trim();
+  if (parsedServer.toLowerCase() !== CODE_MODE_SERVER) {
+    return { text: `Server '${parsedServer}' not found. Available servers are:\n  - ${CODE_MODE_SERVER}\n`, isError: true };
+  }
+  const found = findTool(catalog.tools, tool);
+  if (!found) {
+    const available = catalog.tools.map((entry) => `  - ${entry.name}`).join('\n');
+    return { text: `Tool '${tool}' not found in server '${CODE_MODE_SERVER}'. Available tools are:\n${available}\n`, isError: true };
+  }
+  return { text: toolDocumentation(found, catalog.instructions) };
+}
+
+// ---------------------------------------------------------------------------
+// executeToolCode: the Starlark sandbox
+// ---------------------------------------------------------------------------
+
+/** What one nested tool call hands back to the script. */
+export type ToolOutcome =
+  | { kind: 'ok'; text: string }
+  | { kind: 'error'; text: string };
+
+export type ToolCall = (tool: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<ToolOutcome>;
+
+export interface ExecutionResult {
+  result?: unknown;
+  hasResult: boolean;
+  logs: string[];
+  errors?: { kind: string; message: string; hints: string[] };
+  serverKeys: string[];
+  failedToolCalls?: number;
+}
+
+export interface RunCodeOptions {
+  /** Wall-clock budget for the whole run, tool calls and sleeps included. */
+  timeoutMs: number;
+  limits?: CodeModeLimits;
+}
+
+// Core's lib setting has no DOM types, so describe the WebAssembly calls used here.
+type WasmModule = { readonly __wasmModule: unique symbol };
+type WasmInstance = { readonly __wasmInstance: unique symbol };
+const wasm = (globalThis as unknown as {
+  WebAssembly: {
+    compile(bytes: Uint8Array): Promise<WasmModule>;
+    instantiate(module: WasmModule, imports: object): Promise<WasmInstance>;
+  };
+}).WebAssembly;
+
+interface GoRuntime {
+  argv: string[];
+  importObject: object;
+  exit: (code: number) => void;
+  run(instance: WasmInstance): Promise<void>;
+}
+
+type HostOutcome = { kind: 'ok' | 'error' | 'fatal'; text: string };
+
+interface SandboxHost {
+  request: string;
+  callTool(server: string, tool: string, argsJSON: string): Promise<HostOutcome>;
+  sleep(milliseconds: number): Promise<HostOutcome>;
+  done(resultJSON: string): void;
+  cancel?: (reason: string) => void;
+}
+
+const WASM_NAME = 'codemode-starlark.wasm.gz';
+
+// Go's loader prints a crashed instance's output with console.log, which would
+// corrupt a stdio MCP transport; send it to stderr instead.
+const goFs = (globalThis as { fs?: { writeSync?: (fd: number, buf: Uint8Array) => number } }).fs;
+if (goFs && typeof goFs.writeSync === 'function' && !('readFileSync' in goFs)) {
+  goFs.writeSync = (_fd, buf) => {
+    process.stderr.write(buf);
+    return buf.length;
+  };
+}
+
+function resolveWasmPath(): string {
+  const entrypoint = process.argv[1];
+  let entrypointDir: string | undefined;
+  if (entrypoint) {
+    try {
+      entrypointDir = path.dirname(realpathSync(entrypoint));
+    } catch {
+      entrypointDir = path.dirname(path.resolve(entrypoint));
+    }
+  }
+  const candidates = [
+    ...(entrypointDir ? [path.join(entrypointDir, 'assets', WASM_NAME), path.join(entrypointDir, '..', 'assets', WASM_NAME)] : []),
+    path.join(process.cwd(), 'assets', WASM_NAME),
+    path.join(process.cwd(), 'packages', 'core', 'assets', WASM_NAME),
+    path.join(process.cwd(), 'packages', 'robloxstudio-mcp', 'dist', 'assets', WASM_NAME),
+  ];
+  const found = candidates.find((candidate) => existsSync(candidate));
+  if (!found) throw new Error(`Code mode sandbox not found. Expected ${WASM_NAME} in one of: ${candidates.join(', ')}`);
+  return found;
+}
+
+let wasmModule: Promise<WasmModule> | undefined;
+
+function sandboxModule(): Promise<WasmModule> {
+  wasmModule ??= Promise.resolve()
+    .then(() => wasm.compile(gunzipSync(readFileSync(resolveWasmPath()))))
+    .catch((error: unknown) => {
+      wasmModule = undefined;
+      throw error;
+    });
+  return wasmModule;
+}
+
+function failure(message: string): ExecutionResult {
+  return { hasResult: false, logs: [], serverKeys: [CODE_MODE_SERVER], errors: { kind: 'runtime', message, hints: [] } };
+}
+
+/**
+ * Runs model-written Starlark with studio.<tool>(param=value) bound to `call`.
+ *
+ * Each run gets its own WebAssembly instance of Bifrost's sandbox. A script
+ * reaches nothing but the bound tools, sleep, print and the json and math
+ * modules: no Node APIs, files, network or environment. Step, memory, log,
+ * tool-call and value-size limits are enforced inside the sandbox; the
+ * wall-clock timeout here stops a run that is waiting on a tool or a sleep,
+ * and aborts `signal` so calls still in flight can stop.
+ */
+export async function runCode(code: string, call: ToolCall, toolNames: Iterable<string>, options: RunCodeOptions): Promise<ExecutionResult> {
+  let module: WasmModule;
+  try {
+    module = await sandboxModule();
+  } catch (error) {
+    return failure(`the code mode sandbox could not load: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const abort = new AbortController();
+  const waiting = new Set<(outcome: HostOutcome) => void>();
+  let stopReason: string | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let finish: (text: string) => void = () => {};
+  const finished = new Promise<string>((resolve) => { finish = resolve; });
+
+  // Every host promise settles: with the tool's answer, or as fatal once the run stops.
+  const track = (work: (signal: AbortSignal) => Promise<HostOutcome>): Promise<HostOutcome> => {
+    if (stopReason) return Promise.resolve({ kind: 'fatal', text: stopReason });
+    return new Promise<HostOutcome>((resolve) => {
+      let settled = false;
+      const settle = (outcome: HostOutcome) => {
+        if (settled) return;
+        settled = true;
+        waiting.delete(settle);
+        resolve(outcome);
+      };
+      waiting.add(settle);
+      work(abort.signal).then(settle, (error: unknown) => settle({ kind: 'error', text: error instanceof Error ? error.message : String(error) }));
+    });
+  };
+
+  const stop = (reason: string) => {
+    if (stopReason) return;
+    stopReason = reason;
+    host.cancel?.(reason);
+    abort.abort(new Error(reason));
+    for (const settle of [...waiting]) settle({ kind: 'fatal', text: reason });
+  };
+
+  const key = `__codeModeHost_${randomUUID().replace(/-/g, '')}`;
+  const host: SandboxHost = {
+    request: JSON.stringify({ code, limits: options.limits ?? {}, bindings: { [CODE_MODE_SERVER]: [...toolNames] } }),
+    callTool: (server, tool, argsJSON) => track(async (signal) => {
+      if (server !== CODE_MODE_SERVER) return { kind: 'error', text: `unknown server ${server}` };
+      let args: unknown;
+      try {
+        args = JSON.parse(argsJSON);
+      } catch {
+        return { kind: 'error', text: 'arguments are not valid JSON' };
+      }
+      return call(tool, (args && typeof args === 'object' ? args : {}) as Record<string, unknown>, signal);
+    }),
+    sleep: (milliseconds) => track((signal) => new Promise<HostOutcome>((resolve) => {
+      const wait = Math.max(0, Math.min(Number(milliseconds) || 0, 2 ** 31 - 1));
+      const sleepTimer = setTimeout(() => resolve({ kind: 'ok', text: '' }), wait);
+      signal.addEventListener('abort', () => clearTimeout(sleepTimer), { once: true });
+    })),
+    done: (text) => finish(text),
+  };
+
+  const GoClass = (globalThis as unknown as { Go: new () => GoRuntime }).Go;
+  const go = new GoClass();
+  let exitCode = 0;
+  go.exit = (codeValue) => { exitCode = codeValue; };
+  go.argv = ['codemode-starlark', key];
+  (globalThis as Record<string, unknown>)[key] = host;
+  try {
+    const instance = await wasm.instantiate(module, go.importObject);
+    // The time limit covers the script, not loading the sandbox.
+    timer = setTimeout(() => stop(`Code timed out after ${options.timeoutMs} ms.`), options.timeoutMs);
+    const exited = go.run(instance).then(() => undefined, (error: unknown) => error);
+    const outcome = await Promise.race([finished, exited.then((error) => ({ exited: error }))]);
+    if (typeof outcome !== 'string') {
+      const detail = outcome.exited instanceof Error ? `: ${outcome.exited.message}` : exitCode ? ` (exit code ${exitCode})` : '';
+      return failure(`the code mode sandbox stopped unexpectedly${detail}`);
+    }
+    const parsed = JSON.parse(outcome) as ExecutionResult;
+    return { ...parsed, logs: parsed.logs ?? [], serverKeys: parsed.serverKeys ?? [CODE_MODE_SERVER] };
+  } catch (error) {
+    return failure(`the code mode sandbox stopped: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    clearTimeout(timer);
+    delete (globalThis as Record<string, unknown>)[key];
+    if (!stopReason) {
+      stopReason = 'Code mode run ended.';
+      abort.abort(new Error(stopReason));
+      for (const settle of [...waiting]) settle({ kind: 'fatal', text: stopReason });
+    }
+  }
+}
+
+/** Compact JSON with sorted keys (Bifrost indents it; compact saves tokens). */
+export function compactJson(value: unknown): string {
+  const sort = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(sort);
+    if (item && typeof item === 'object') {
+      return Object.fromEntries(Object.keys(item).sort().map((name) => [name, sort((item as Record<string, unknown>)[name])]));
+    }
+    return item;
+  };
+  return JSON.stringify(sort(value)) ?? 'null';
+}
+
+function completionLine(failedCalls: number): string {
+  if (failedCalls === 0) return 'Execution completed successfully.';
+  if (failedCalls === 1) return 'Execution completed, but 1 nested tool call failed.';
+  return `Execution completed, but ${failedCalls} nested tool calls failed.`;
+}
+
+/** Bifrost's executeToolCode response text. */
+export function formatExecutionResult(result: ExecutionResult): CodeModeText {
+  const serverKeys = result.serverKeys.join(', ');
+  if (result.errors) {
+    const logs = result.logs.length > 0 ? `\n\nPrint output:\n${result.logs.join('\n')}\n` : '';
+    return {
+      text: `Execution ${result.errors.kind} error:\n\n${result.errors.message}\n\nHints:\n${result.errors.hints.join('\n')}${logs}\n\nEnvironment:\n  Available server keys: ${serverKeys}`,
+      isError: true,
+    };
+  }
+  if (result.logs.length === 0 && !result.hasResult) {
+    const hints = [
+      'Add print() statements throughout your code to debug and see what\'s happening at each step',
+      'Assign the final value to \'result\' variable if you want to return it: result = computed_value',
+      'Check that your tool calls are actually executing and returning data',
+    ];
+    return {
+      text: `Execution completed but produced no data:\n\nThe code executed without errors but returned no output (no print output and no result variable).\n\nHints:\n${hints.join('\n')}\n\nEnvironment:\n  Available server keys: ${serverKeys}`,
+      isError: true,
+    };
+  }
+  const done = completionLine(result.failedToolCalls ?? 0);
+  let text = result.logs.length > 0 ? `Print output:\n${result.logs.join('\n')}\n\n${done}` : done;
+  if (result.hasResult) text += `\nReturn value: ${compactJson(result.result)}`;
+  return { text };
 }

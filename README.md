@@ -147,46 +147,76 @@ See [Native Linux with Wine](docs/configuration.md#native-linux-with-wine).
 ## Code mode (Reduce Token Usage / Increased Productivity)
 
 Add `--code-mode` (or set `ROBLOX_MCP_CODE_MODE=1`, which also works for the
-inspector edition) to replace the full tool list with two tools, following
-Cloudflare's [Code Mode](https://blog.cloudflare.com/code-mode/) and its
-[search/execute server](https://blog.cloudflare.com/code-mode-mcp/):
+inspector edition) to replace the full tool list with the four meta-tools of
+[Bifrost's Code Mode](https://docs.getbifrost.ai/mcp/code-mode). The Studio tools
+become one server, `studio`, that the model calls from Python-like code:
 
-- `search`: keywords in, TypeScript signatures out (an empty query lists every tool).
-  Several exact tool names separated by spaces return exactly those signatures in one call.
-  The script tools (`get_script_source`, `set_script_source`, `edit_script_lines`,
-  `insert_script_lines`, `delete_script_lines`, `grep_scripts`,
-  `find_and_replace_in_scripts`), `upload_asset`, `search_assets`,
-  `get_asset_details` and the testing tools (`execute_luau`, `eval_server_runtime`,
-  `eval_client_runtime`, `solo_playtest`, `multiplayer_playtest`, `get_runtime_logs`,
-  `get_request_status`, `simulate_mouse_input`, `simulate_keyboard_input`,
-  `character_navigation`) also declare
-  the shape of their results; other tools return `any`. A call that outlasts the
-  response budget resolves to a pending `requestId` for `get_request_status`.
-- `execute`: JavaScript that calls `studio.<tool_name>(input)`, chains calls and
-  returns only what the model needs. Inputs are checked against each tool's schema.
-  Independent calls in a `Promise.all` run in parallel (up to 16 at once; the rest
-  wait). Use `Promise.allSettled` to keep the other results when one call fails.
-  `await sleep(ms)` (or `setTimeout`) waits, for example during a playtest.
+1. `listToolFiles`: lists the virtual stub files, `servers/studio.pyi`.
+2. `readToolFile`: compact Python signatures of every Studio tool
+   (`def get_script_source(instancePath: str, line_range: str = None) -> dict:  # ...`).
+   `startLine`/`endLine` read part of the file.
+3. `getToolDocs` (optional): the full documentation of one tool, every argument,
+   and how to read its result. The script tools (`get_script_source`,
+   `set_script_source`, `edit_script_lines`, `insert_script_lines`,
+   `delete_script_lines`, `grep_scripts`, `find_and_replace_in_scripts`),
+   `upload_asset`, `search_assets`, `get_asset_details` and the testing tools
+   (`execute_luau`, `eval_server_runtime`, `eval_client_runtime`, `solo_playtest`,
+   `multiplayer_playtest`, `get_runtime_logs`, `get_request_status`,
+   `simulate_mouse_input`, `simulate_keyboard_input`, `character_navigation`) also
+   document the fields of their result. A call that outlasts the response budget
+   returns a pending `requestId` for `get_request_status`.
+4. `executeToolCode`: runs [Starlark](https://github.com/bazelbuild/starlark), a
+   subset of Python. Tools are called synchronously with keyword arguments, and only
+   `print()` output and the `result` variable go back to the model:
+
+```python
+hits = studio.grep_scripts(pattern="TODO")
+if hasattr(hits, "error"):
+    fail(hits.error)          # a failed call is an error value, not an exception
+result = [h["instancePath"] for h in hits["results"]][:10]
+```
+
+Independent calls run in parallel with `gather`: describe each call with
+`.defer(...)` and `gather` runs up to 16 at once, returning the results in order
+(a failed one is an error value, so the others still come back):
+
+```python
+paths = ["game.ServerScriptService.Main", "game.ReplicatedStorage.Shared.Util"]
+sources = gather([studio.get_script_source.defer(instancePath=p) for p in paths])
+result = {p: s["lineCount"] for p, s in zip(paths, sources) if not hasattr(s, "error")}
+```
+
+Inputs are checked against each tool's schema. There is no `try`/`except`,
+`import`, class or `async`; `json` (`json.decode`, `json.encode`) and `math` are
+available, and `sleep(seconds)` waits, for example during a playtest. Each call
+starts in a fresh scope.
 
 ```bash
 claude mcp add robloxstudio -- npx -y @envnyx/robloxstudio-mcp@latest --auto-install-plugin --code-mode
 ```
 
-With the 51 standard tools, the `tools/list` payload drops from 53,463 to 1,360
-characters.
+With the 52 standard tools, the `tools/list` payload drops from about 54,650 to
+4,560 characters. Return values come back as compact JSON.
 
-The code runs in a [QuickJS](https://github.com/justjake/quickjs-emscripten)
-WebAssembly sandbox, a new one for each `execute` call. It has only `studio`,
-`console`, `sleep` and `setTimeout` in scope: no Node APIs, files, network or
-environment variables, so it cannot read your Open Cloud API key. Each run is
-limited to 256 MiB of memory and 5 minutes, and any stretch of code that runs
-for 10 seconds without an `await` is stopped so it cannot freeze the server. When
-a run ends, calls still running are cancelled where the tool supports it
+The code runs in Bifrost's Starlark sandbox
+([canonical/starlark](https://github.com/canonical/starlark), ported from
+[Bifrost](https://github.com/maximhq/bifrost) and compiled to WebAssembly from
+`packages/core/codemode-starlark`), a new instance for each `executeToolCode` call.
+A script reaches only `studio`, `print`, `sleep`, `json` and `math`: no Node APIs,
+files, network or environment variables, so it cannot read your Open Cloud API key.
+Bifrost's per-run limits apply: 64 KiB of source, 1,000,000 steps, 64 MiB of
+memory, 64 KiB of output, 250 tool calls (each call in a `gather` counts), 1 MiB per value or tool result, and
+nesting depth 64. Change them with `ROBLOX_MCP_CODE_MODE_LIMITS`, a JSON object
+with Bifrost's `code_mode_limits` keys, for example
+`ROBLOX_MCP_CODE_MODE_LIMITS='{"max_tool_calls":500}'`. A run may last 5 minutes in
+total; when it ends, calls still running are cancelled where the tool supports it
 (`grep_scripts`, the `eval_*_runtime` waits, playtest control, `get_runtime_logs`,
 `get_request_status`, `import_rbxm`); other calls, such as script writes, finish,
-and cancelling never undoes changes already made. Tool calls still act on Studio and Roblox as usual, so
-code mode is off by default and meant for agents you already trust with
-`execute_luau`.
+and cancelling never undoes changes already made. Set
+`ROBLOX_MCP_CODE_MODE_BINDING_LEVEL=tool` for one stub file per tool
+(`servers/studio/<tool>.pyi`) instead of one per server. Tool calls still act on
+Studio and Roblox as usual, so code mode is off by default and meant for agents
+you already trust with `execute_luau`.
 
 ## Inspector edition
 

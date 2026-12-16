@@ -8,7 +8,22 @@ import {
   type ToolAnnotations,
 } from '@modelcontextprotocol/server';
 import { MultiplayerGroupInUseError, RequestFailure, RoutingFailure, StudioOperationError } from './bridge-service.js';
-import { CODE_MODE_INSTRUCTIONS, CODE_MODE_MAX_PARALLEL_CALLS, codeModeEnabled, runCode, searchTools } from './code-mode.js';
+import {
+  CODE_MODE_INSTRUCTIONS,
+  codeModeBindingLevel,
+  codeModeEnabled,
+  codeModeLimits,
+  formatExecutionResult,
+  getToolDocs,
+  listToolFiles,
+  listToolFilesDescription,
+  readToolFile,
+  runCode,
+  type CodeModeBindingLevel,
+  type CodeModeCatalog,
+  type CodeModeLimits,
+  type ToolOutcome,
+} from './code-mode.js';
 import { registerResourceHandlers } from './mcp-compat.js';
 import { OpenCloudOperationError } from './opencloud-client.js';
 import { StudioLaunchPreDispatchError } from './studio-instance-manager.js';
@@ -39,8 +54,14 @@ export interface McpRuntimeOptions {
   ) => Promise<unknown>;
   allowedTools?: ReadonlySet<string>;
   era: ProtocolEra;
-  /** Expose search + execute instead of every tool; defaults to ROBLOX_MCP_CODE_MODE. */
+  /** Expose Bifrost-style code mode instead of every tool; defaults to ROBLOX_MCP_CODE_MODE. */
   codeMode?: boolean;
+  /** One .pyi per server or per tool; defaults to ROBLOX_MCP_CODE_MODE_BINDING_LEVEL, else server. */
+  codeModeBindingLevel?: CodeModeBindingLevel;
+  /** Per-execution budgets; defaults to ROBLOX_MCP_CODE_MODE_LIMITS. */
+  codeModeLimits?: CodeModeLimits;
+  /** Wall-clock budget of one executeToolCode call; defaults to 5 minutes. */
+  codeModeTimeoutMs?: number;
 }
 
 type ResultContent =
@@ -426,68 +447,138 @@ export function createToolServer(options: McpRuntimeOptions): McpServer {
 
 const CODE_MODE_TIMEOUT_MS = 5 * 60_000;
 
+/**
+ * Joins a result's text blocks the way Bifrost does: several blocks that are each
+ * valid JSON become one JSON array; anything else is joined with newlines.
+ */
+function joinTextBlocks(texts: string[]): string {
+  if (texts.length > 1 && texts.every((text) => {
+    try { JSON.parse(text); return true; } catch { return false; }
+  })) {
+    return `[${texts.join(',')}]`;
+  }
+  return texts.join('\n');
+}
+
 function registerCodeModeTools(
   server: McpServer,
   definitions: readonly ToolDefinition[],
   options: McpRuntimeOptions,
 ): void {
-  const catalog = definitions.map(publicToolDefinition);
-  const names = new Set(catalog.map((tool) => tool.name));
+  const catalog: CodeModeCatalog = {
+    tools: definitions.map(publicToolDefinition),
+    bindingLevel: options.codeModeBindingLevel ?? codeModeBindingLevel(),
+    // The server instructions already reach the client in the MCP handshake
+    // (CODE_MODE_INSTRUCTIONS + serverInstructions), so the stubs do not repeat them.
+  };
+  const names = catalog.tools.map((tool) => tool.name);
+  const limits = options.codeModeLimits ?? codeModeLimits();
+  const timeoutMs = options.codeModeTimeoutMs ?? CODE_MODE_TIMEOUT_MS;
   // Calls from code skip the SDK's per-tool argument check, so validate here.
   const inputSchemas = new Map(definitions.map((definition) =>
     [definition.name, fromJsonSchema<Record<string, unknown>>(definition.inputSchema as Record<string, unknown>)]));
+  const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
   server.registerTool(
-    'search',
+    'listToolFiles',
     {
-      description: 'Find Studio tools. Keywords return the best matching TypeScript signatures; exact tool names separated by spaces return exactly those signatures in one call. An empty query lists every tool.',
-      inputSchema: fromJsonSchema<{ query: string; limit?: number }>({
+      description: listToolFilesDescription(catalog),
+      inputSchema: fromJsonSchema<Record<string, never>>({ type: 'object', properties: {}, required: [] }),
+      annotations: readOnly,
+    },
+    async () => ({ content: [{ type: 'text', text: listToolFiles(catalog) }] }),
+  );
+
+  const usage = 'The def names are the exact names to call in executeToolCode as <server>.<tool>(param=value). '
+    + 'Omit startLine and endLine to get the whole file, and once you have it do not read it again. '
+    + 'If a signature is not enough to call a tool, use getToolDocs; otherwise go to executeToolCode.';
+  server.registerTool(
+    'readToolFile',
+    {
+      description: catalog.bindingLevel === 'server'
+        ? `Code mode, step 2 of 4. Returns the Python signatures of every tool on one server, each with a short description, plus any usage rules the server publishes. Read a server's file before writing code for it. ${usage}`
+        : `Code mode, step 2 of 4. Returns the Python signature of one tool with a short description, plus any usage rules its server publishes. Read a tool's file before writing code that calls it. ${usage}`,
+      inputSchema: fromJsonSchema<{ fileName: string; startLine?: number; endLine?: number }>({
         type: 'object',
         properties: {
-          query: { type: 'string', description: 'Keywords ("edit script") or exact tool names ("get_script_source edit_script_lines").' },
-          limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max signatures; default 8.' },
+          fileName: {
+            type: 'string',
+            description: catalog.bindingLevel === 'server'
+              ? 'Path exactly as listToolFiles lists it, e.g. servers/studio.pyi.'
+              : 'Path exactly as listToolFiles lists it, e.g. servers/studio/get_script_source.pyi.',
+          },
+          startLine: { type: 'number', description: 'Optional 1-based first line to read. Omit to read the whole file.' },
+          endLine: { type: 'number', description: 'Optional 1-based last line to read. Omit to read the whole file.' },
         },
-        required: ['query'],
+        required: ['fileName'],
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: readOnly,
     },
-    async (args) => ({ content: [{ type: 'text', text: searchTools(catalog, args.query, args.limit ?? 8) }] }),
+    async (args) => {
+      const file = readToolFile(catalog, args.fileName, args.startLine, args.endLine);
+      return { content: [{ type: 'text', text: file.text }], ...(file.isError ? { isError: true } : {}) };
+    },
   );
 
   server.registerTool(
-    'execute',
+    'getToolDocs',
     {
-      description: 'Run JavaScript (an async function body, or an async arrow function) with studio.<tool>(input) in scope. Batch a whole step into one call: await dependent calls in sequence and run independent ones with Promise.all (up to 16 at once; Promise.allSettled tolerates failures). Return a value or console.log what you need; failed tool calls throw. await sleep(ms) waits. Runs in a sandbox with no Node, file or network access.',
+      description: 'Code mode, optional step 3 of 4. Returns the full documentation of one tool: its whole description, '
+        + 'every parameter with its type, whether it is required and what it means, and how to read its result. '
+        + 'Use it only when the readToolFile signature is not enough to call the tool correctly. Next: executeToolCode.',
+      inputSchema: fromJsonSchema<{ server: string; tool: string }>({
+        type: 'object',
+        properties: {
+          server: { type: 'string', description: 'Server name as listToolFiles lists it, e.g. studio.' },
+          tool: { type: 'string', description: 'Tool name as readToolFile shows it, e.g. get_script_source.' },
+        },
+        required: ['server', 'tool'],
+      }),
+      annotations: readOnly,
+    },
+    async (args) => {
+      const docs = getToolDocs(catalog, args.server, args.tool);
+      return { content: [{ type: 'text', text: docs.text }], ...(docs.isError ? { isError: true } : {}) };
+    },
+  );
+
+  server.registerTool(
+    'executeToolCode',
+    {
+      description: 'Code mode, step 4 of 4. Runs Starlark, a subset of Python, in a sandbox where each code mode server is a global object: '
+        + 'r = studio.get_script_source(instancePath="game.ServerScriptService.Main"). Use only the tool and parameter names you read with readToolFile. '
+        + 'Every call starts in a fresh scope; nothing carries over between calls. '
+        + 'Return a value by assigning it to result; print() output is returned too. '
+        + 'DIFFERENCES FROM PYTHON: '
+        + '1. No try/except/raise. A failed tool call returns an error value: check hasattr(r, "error"), read r.error, and call fail(r.error) to stop the run. A timeout still ends the run. '
+        + '2. No classes, imports, async/await, f-strings or the is operator. Use dicts and functions, "%s" % value formatting, and ==. '
+        + '3. No direct network or file access; use MCP tools. '
+        + '4. Call tools with keyword arguments, and read results with r["key"], not r.key. Strings work as in Python, including "\\n" and triple quotes. '
+        + `5. A run may take up to ${Math.round(timeoutMs / 1000)} s in total and up to ${limits.max_tool_calls ?? 250} tool calls. A plain call runs alone; to run independent calls at once, write rs = gather([studio.get_script_source.defer(instancePath=p) for p in paths]): up to 16 run in parallel, results come back in order, failed ones as error values. sleep(seconds) waits, for example during a playtest. `
+        + 'AVAILABLE BUILTINS: print, len, range, enumerate, zip, sorted, reversed, min, max, '
+        + 'int, float, str, bool, list, dict, tuple, set, hasattr, getattr, type, chr, ord, any, all, hash, repr, fail, sleep, gather. '
+        + 'MODULES: json (json.decode(s), json.encode(v)), math (math.floor, math.sqrt and the like). '
+        + 'If the code fails, fix it and run again. Before rerunning code that already called tools, check what those calls changed so you do not repeat a write.',
       inputSchema: fromJsonSchema<{ code: string }>({
         type: 'object',
-        properties: { code: { type: 'string', description: 'e.g. const r = await studio.get_place_info({}); return r.placeId;' } },
+        properties: {
+          code: {
+            type: 'string',
+            description: 'Starlark code to run. Example:\ninfo = studio.get_place_info()\nresult = info["placeId"]',
+          },
+        },
         required: ['code'],
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     async (args, context) => {
       const media: CallToolResult['content'] = [];
-      // Independent calls in one Promise.all run together, capped so a large batch
-      // cannot exceed the plugin's active-request admission limit.
-      let active = 0;
-      const waiting: Array<() => void> = [];
-      const acquire = () => (active < CODE_MODE_MAX_PARALLEL_CALLS
-        ? (active++, Promise.resolve())
-        : new Promise<void>((resolve) => { waiting.push(resolve); }));
-      const release = () => {
-        const next = waiting.shift();
-        if (next) next();
-        else active--;
-      };
-      const call = async (name: string, input: unknown, runSignal: AbortSignal) => {
-        const checked = await inputSchemas.get(name)!['~standard'].validate(input);
+      const call = async (name: string, input: Record<string, unknown>, runSignal: AbortSignal): Promise<ToolOutcome> => {
+        const schema = inputSchemas.get(name);
+        if (!schema) return { kind: 'error', text: `unknown tool ${name}` };
+        const checked = await schema['~standard'].validate(input);
         if (checked.issues) {
-          throw new Error(`${name}: invalid input: ${checked.issues.map((issue) => issue.message).join('; ')}`);
-        }
-        await acquire();
-        if (runSignal.aborted) {
-          release();
-          throw new Error(`${name}: not sent, the code already finished or timed out`);
+          return { kind: 'error', text: `invalid arguments: ${checked.issues.map((issue) => issue.message).join('; ')}` };
         }
         let result: CallToolResult;
         try {
@@ -495,28 +586,21 @@ function registerCodeModeTools(
           const signal = AbortSignal.any([context.mcpReq.signal, runSignal]);
           const raw = await options.invoke(options.getTools(), name, checked.value, { signal });
           result = normalizeToolResult(raw, 'modern');
-          release();
         } catch (error) {
-          release();
-          throw new Error(`${name}: ${JSON.stringify(publicToolErrorBody(name, error))}`);
+          return { kind: 'error', text: JSON.stringify(publicToolErrorBody(name, error)) };
         }
         media.push(...result.content.filter((block) => block.type !== 'text'));
-        const text = result.content
-          .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-          .join('\n');
-        if (result.isError) throw new Error(`${name}: ${result.structuredContent ? JSON.stringify(result.structuredContent) : text}`);
-        return result.structuredContent ?? text;
+        const text = result.structuredContent
+          ? JSON.stringify(result.structuredContent)
+          : joinTextBlocks(result.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])));
+        return { kind: result.isError ? 'error' : 'ok', text };
       };
 
-      const run = await runCode(args.code, call, names, CODE_MODE_TIMEOUT_MS);
-      const lines = [...run.logs];
-      if (run.error !== undefined) lines.push(`Error: ${run.error}`);
-      else if (run.result !== undefined) {
-        lines.push(typeof run.result === 'string' ? run.result : JSON.stringify(run.result) ?? String(run.result));
-      }
+      const run = await runCode(args.code, call, names, { timeoutMs, limits });
+      const response = formatExecutionResult(run);
       return {
-        content: [{ type: 'text', text: lines.join('\n') || '(no output)' }, ...media],
-        ...(run.error !== undefined ? { isError: true } : {}),
+        content: [{ type: 'text', text: response.text }, ...media],
+        ...(response.isError ? { isError: true } : {}),
       };
     },
   );
