@@ -4,7 +4,8 @@
 // removed, Bifrost's schemas.MCPCodeModeLimits replaced by Limits, the tool
 // caller reports a failed call as toolErrorValue, parse errors are reported
 // as kind "syntax", positional arguments other than one dict are refused, and
-// a sleep(seconds) builtin added for Studio playtests.
+// sleep(seconds) and gather([...]) builtins and studio.<tool>.defer(...) added
+// (see gather.go).
 
 package main
 
@@ -175,62 +176,101 @@ func runSandbox(ctx context.Context, limits Limits, code string, bindings map[st
 	servers := make([]string, 0, len(bindings))
 	calls := 0
 	failedCalls := 0
+	// finishCall turns a tool's answer into the script's value, counting failed calls.
+	finishCall := func(thread *starlark.Thread, result interface{}) (starlark.Value, error) {
+		if _, failed := result.(toolErrorValue); failed {
+			failedCalls++
+		}
+		return newValueConversion(thread).fromGo(result, 0)
+	}
+	reserveCalls := func(thread *starlark.Thread, n int) error {
+		calls += n
+		if calls > limits.MaxToolCalls {
+			return fmt.Errorf("code mode tool call limit exceeded")
+		}
+		return thread.AddSteps(starlark.SafeInt(n))
+	}
 	for client, tools := range bindings {
 		members := starlark.StringDict{}
 		for _, tool := range tools {
 			if !isValidStarlarkIdentifier(tool) {
 				continue
 			}
-			if err := thread.AddAllocs(starlark.SafeInt(512 + len(client) + 3*len(tool))); err != nil {
+			if err := thread.AddAllocs(starlark.SafeInt(1024 + 2*len(client) + 6*len(tool))); err != nil {
 				return sandboxFailure(err.Error())
 			}
 			client, tool := client, tool
-			members[tool] = starlark.NewBuiltinWithSafety(tool, starlark.CPUSafe|starlark.MemSafe|starlark.TimeSafe,
-				func(thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-					calls++
-					if calls > limits.MaxToolCalls {
-						return nil, fmt.Errorf("code mode tool call limit exceeded")
-					}
-					converter := newValueConversion(thread)
-					values := map[string]interface{}{}
-					for _, kw := range kwargs {
-						key := string(kw[0].(starlark.String))
-						if err := converter.stringSize(key); err != nil {
-							return nil, err
-						}
-						value, err := converter.toGo(kw[1], 0)
+			members[tool] = &toolFunction{
+				name: client + "." + tool,
+				call: starlark.NewBuiltinWithSafety(tool, toolSafety,
+					func(thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+						values, err := toolArguments(thread, client, tool, args, kwargs)
 						if err != nil {
 							return nil, err
 						}
-						values[key] = value
-					}
-					if len(args) > 0 {
-						dict, ok := args[0].(*starlark.Dict)
-						if !ok || len(args) > 1 || len(kwargs) > 0 {
-							return nil, fmt.Errorf("%s.%s takes keyword arguments: %s.%s(param=value)", client, tool, client, tool)
+						if err := reserveCalls(thread, 1); err != nil {
+							return nil, err
 						}
-						value, err := converter.toGo(dict, 0)
+						result, err := call(thread.Context(), client, tool, values, appendToolLog)
+						if err != nil {
+							return nil, fmt.Errorf("tool call failed: %w", err)
+						}
+						return finishCall(thread, result)
+					}),
+				deferFn: starlark.NewBuiltinWithSafety("defer", toolSafety,
+					func(thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+						values, err := toolArguments(thread, client, tool, args, kwargs)
 						if err != nil {
 							return nil, err
 						}
-						values = value.(map[string]interface{})
-					}
-					if err := thread.AddSteps(starlark.SafeInt(1)); err != nil {
-						return nil, err
-					}
-					result, err := call(thread.Context(), client, tool, values, appendToolLog)
-					if err != nil {
-						return nil, fmt.Errorf("tool call failed: %w", err)
-					}
-					if _, failed := result.(toolErrorValue); failed {
-						failedCalls++
-					}
-					return newValueConversion(thread).fromGo(result, 0)
-				})
+						if err := thread.AddAllocs(starlark.SafeInt(64)); err != nil {
+							return nil, err
+						}
+						return &deferredCall{server: client, tool: tool, args: values}, nil
+					}),
+			}
 		}
 		predeclared[client] = starlarkstruct.FromStringDict(starlark.String(client), members)
 		servers = append(servers, client)
 	}
+	predeclared["gather"] = starlark.NewBuiltinWithSafety("gather", toolSafety,
+		func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			var batch starlark.Iterable
+			if err := starlark.UnpackPositionalArgs(fn.Name(), args, kwargs, 1, &batch); err != nil {
+				return nil, err
+			}
+			var deferred []*deferredCall
+			iter := batch.Iterate()
+			defer iter.Done()
+			var item starlark.Value
+			for iter.Next(&item) {
+				d, ok := item.(*deferredCall)
+				if !ok {
+					return nil, fmt.Errorf("gather: want a list of studio.<tool>.defer(...) calls, got %s", item.Type())
+				}
+				deferred = append(deferred, d)
+			}
+			if err := iter.Err(); err != nil {
+				return nil, err
+			}
+			if err := thread.AddAllocs(starlark.SafeMul(len(deferred), 128)); err != nil {
+				return nil, err
+			}
+			if err := reserveCalls(thread, len(deferred)); err != nil {
+				return nil, err
+			}
+			results, err := gatherCalls(thread.Context(), deferred, call, appendToolLog)
+			if err != nil {
+				return nil, fmt.Errorf("tool call failed: %w", err)
+			}
+			values := make([]starlark.Value, len(results))
+			for i, result := range results {
+				if values[i], err = finishCall(thread, result); err != nil {
+					return nil, err
+				}
+			}
+			return starlark.NewList(values), nil
+		})
 	// A server bound under a module's name keeps it, so scripts already calling it still work.
 	for name, module := range sandboxModules {
 		if _, taken := predeclared[name]; !taken {

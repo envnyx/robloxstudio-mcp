@@ -35,7 +35,7 @@ export const CODE_MODE_SERVER_DESCRIPTION = 'Roblox Studio: instances, scripts, 
 
 export const CODE_MODE_TOOL_NAMES = ['listToolFiles', 'readToolFile', 'getToolDocs', 'executeToolCode'] as const;
 
-export const CODE_MODE_INSTRUCTIONS = `Code mode: Studio tools are not listed individually. They are the "${CODE_MODE_SERVER}" server, reached through code: listToolFiles -> readToolFile("servers/${CODE_MODE_SERVER}.pyi") for the Python signatures -> getToolDocs(server="${CODE_MODE_SERVER}", tool=...) when a signature is not enough (it also shows the result shape) -> executeToolCode with Starlark (a Python subset) that calls ${CODE_MODE_SERVER}.<tool>(param=value) synchronously. Do a whole step in one executeToolCode: chain calls, loop, filter, and assign only what you need to result or print() it. A failed call returns an error value (hasattr(r, "error")); sleep(seconds) waits, for example during a playtest. Tool names below are ${CODE_MODE_SERVER} methods.`;
+export const CODE_MODE_INSTRUCTIONS = `Code mode: Studio tools are not listed individually. They are the "${CODE_MODE_SERVER}" server, reached through code: listToolFiles -> readToolFile("servers/${CODE_MODE_SERVER}.pyi") for the Python signatures -> getToolDocs(server="${CODE_MODE_SERVER}", tool=...) when a signature is not enough (it also shows the result shape) -> executeToolCode with Starlark (a Python subset) that calls ${CODE_MODE_SERVER}.<tool>(param=value) synchronously. Do a whole step in one executeToolCode: chain calls, loop, filter, and assign only what you need to result or print() it. Run independent calls together with rs = gather([${CODE_MODE_SERVER}.<tool>.defer(param=value), ...]) (up to 16 at once, results in order). A failed call returns an error value (hasattr(r, "error")); sleep(seconds) waits, for example during a playtest. Tool names below are ${CODE_MODE_SERVER} methods.`;
 
 export function codeModeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return /^(1|true|yes)$/i.test(env.ROBLOX_MCP_CODE_MODE ?? '');
@@ -363,6 +363,7 @@ export function compactSignatures(tools: readonly CodeModeTool[], toolLevel: boo
     '# Results: the decoded JSON when the server sends JSON (a dict or list, or a number, bool or None), otherwise a str.',
     '# json.decode(s) parses a str that holds JSON; plain text raises.',
     '# A call that fails returns an error value: check hasattr(r, "error"); r.error holds the message, and fail(r.error) stops the run.',
+    `# Parallel: rs = gather([${CODE_MODE_SERVER}.tool_a.defer(param=value), ...]) runs up to 16 calls at once; results come back in order.`,
     `# For detailed docs, including the result shape where known: use getToolDocs(server="${CODE_MODE_SERVER}", tool="tool_name")`,
     '# Note: Descriptions may be truncated. Use getToolDocs for full details.',
   ];
@@ -465,6 +466,8 @@ export function toolDocumentation(tool: CodeModeTool, instructions?: string): st
     '# USAGE INSTRUCTIONS:',
     `# Call tools using: result = ${CODE_MODE_SERVER}.tool_name(param=value)`,
     '# No async/await needed - calls are synchronous.',
+    `# Run independent calls at once: rs = gather([${CODE_MODE_SERVER}.tool_name.defer(param=value), ...])`,
+    '# (up to 16 in parallel; results in the same order, failed ones as error values).',
     '#',
     '# CRITICAL - HANDLING RESPONSES:',
     '# A tool returns the decoded JSON when the server sends JSON: a dict or list,',
@@ -729,8 +732,8 @@ export async function runCode(code: string, call: ToolCall, toolNames: Iterable<
   }
 }
 
-/** JSON with sorted keys and two-space indentation (Bifrost's MarshalSortedIndent). */
-export function sortedJson(value: unknown): string {
+/** Compact JSON with sorted keys (Bifrost indents it; compact saves tokens). */
+export function compactJson(value: unknown): string {
   const sort = (item: unknown): unknown => {
     if (Array.isArray(item)) return item.map(sort);
     if (item && typeof item === 'object') {
@@ -738,7 +741,7 @@ export function sortedJson(value: unknown): string {
     }
     return item;
   };
-  return JSON.stringify(sort(value), null, 2) ?? 'null';
+  return JSON.stringify(sort(value)) ?? 'null';
 }
 
 function completionLine(failedCalls: number): string {
@@ -770,6 +773,6 @@ export function formatExecutionResult(result: ExecutionResult): CodeModeText {
   }
   const done = completionLine(result.failedToolCalls ?? 0);
   let text = result.logs.length > 0 ? `Print output:\n${result.logs.join('\n')}\n\n${done}` : done;
-  if (result.hasResult) text += `\nReturn value: ${sortedJson(result.result)}`;
+  if (result.hasResult) text += `\nReturn value: ${compactJson(result.result)}`;
   return { text };
 }

@@ -1,6 +1,7 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { CODE_MODE_RESULT_SCHEMAS } from '../code-mode-results.js';
 import {
+  formatExecutionResult,
   formatPythonParams,
   getToolDocs,
   listToolFiles,
@@ -195,6 +196,47 @@ describe('code mode', () => {
     expect(results.map((result) => result.result)).toEqual([0, 1, 2, 3]);
   });
 
+  test('gather runs deferred calls in parallel, up to 16 at once, in order', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const slow: ToolCall = async (tool, args) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      inFlight--;
+      return tool === 'fails' ? { kind: 'error', text: `bad ${String(args.i)}` } : { kind: 'ok', text: JSON.stringify(args.i) };
+    };
+    const started = Date.now();
+    const result = await run(
+      'calls = [studio.echo.defer(i=i) for i in range(32)] + [studio.fails.defer(i=99)]\nrs = gather(calls)\nresult = [len(rs), rs[0], rs[31], rs[32].error]',
+      slow,
+    );
+    const elapsed = Date.now() - started;
+    expect(result.errors).toBeUndefined();
+    expect(result.result).toEqual([33, 0, 31, 'bad 99']);
+    expect(result.failedToolCalls).toBe(1);
+    expect(maxInFlight).toBe(16);
+    // 33 calls of 20 ms take about 3 rounds in parallel, not 660 ms one by one.
+    expect(elapsed).toBeLessThan(500);
+    expect((await run('gather([1])')).errors?.message).toContain('studio.<tool>.defer');
+    expect((await run('gather([studio.echo.defer() for i in range(5)])', echo, 5_000, { max_tool_calls: 4 })).errors?.message)
+      .toContain('tool call limit exceeded');
+  });
+
+  test('a timeout stops a gather and aborts its calls', async () => {
+    let aborted = 0;
+    const result = await run('gather([studio.hang.defer() for i in range(3)])', async (_tool, _args, signal) => new Promise((resolve) => {
+      signal.addEventListener('abort', () => { aborted++; resolve({ kind: 'ok', text: '1' }); });
+    }), 100);
+    expect(result.errors?.message).toContain('Code timed out after 100 ms');
+    expect(aborted).toBe(3);
+  });
+
+  test('returns the result as compact JSON', () => {
+    expect(formatExecutionResult({ hasResult: true, result: { b: [1, 2], a: 'x' }, logs: [], serverKeys: ['studio'] }).text)
+      .toBe('Execution completed successfully.\nReturn value: {"a":"x","b":[1,2]}');
+  });
+
   test('exposes the four Bifrost meta-tools, and executeToolCode chains calls', async () => {
     const calls: string[] = [];
     const { client, close } = await connect(async (_tools, name, args) => {
@@ -232,6 +274,25 @@ describe('code mode', () => {
       expect(text(broken)).toMatch(/^Execution (runtime|syntax) error:/);
       expect(text(broken)).toContain('Available server keys: studio');
       expect(calls).toEqual(['get_place_info', 'get_script_source']);
+    } finally {
+      await close();
+    }
+  });
+
+  test('executeToolCode runs a gather batch against the tools in parallel', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const { client, close } = await connect(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight--;
+      return { content: [{ type: 'text', text: JSON.stringify({ placeId: 1 }) }] };
+    }, true);
+    try {
+      const result = await client.callTool({ name: 'executeToolCode', arguments: { code: 'rs = gather([studio.get_place_info.defer() for i in range(40)])\nresult = len(rs)' } });
+      expect(text(result)).toBe('Execution completed successfully.\nReturn value: 40');
+      expect(maxInFlight).toBe(16);
     } finally {
       await close();
     }

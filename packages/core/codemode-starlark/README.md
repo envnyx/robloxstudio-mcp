@@ -10,6 +10,8 @@ License 2.0, see `LICENSE-bifrost.txt`) and built for Node as WebAssembly.
   conversion and error hints, on [canonical/starlark](https://github.com/canonical/starlark)
   (BSD 3-Clause, see `LICENSE-starlark.txt`), which meters steps and memory.
   Each file's header lists what changed from Bifrost.
+- `gather.go`: not from Bifrost. `studio.<tool>.defer(...)` and `gather([...])`,
+  which run a batch of tool calls concurrently (up to 16 at once).
 - `host_js.go`: the bridge to `packages/core/src/code-mode.ts` (one instance per run).
 
 The server loads `packages/core/assets/codemode-starlark.wasm.gz` with Go's

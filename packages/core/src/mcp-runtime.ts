@@ -554,9 +554,9 @@ function registerCodeModeTools(
         + '2. No classes, imports, async/await, f-strings or the is operator. Use dicts and functions, "%s" % value formatting, and ==. '
         + '3. No direct network or file access; use MCP tools. '
         + '4. Call tools with keyword arguments, and read results with r["key"], not r.key. Strings work as in Python, including "\\n" and triple quotes. '
-        + `5. A run may take up to ${Math.round(timeoutMs / 1000)} s in total and up to ${limits.max_tool_calls ?? 64} tool calls; tool calls run one at a time. sleep(seconds) waits, for example during a playtest. `
+        + `5. A run may take up to ${Math.round(timeoutMs / 1000)} s in total and up to ${limits.max_tool_calls ?? 64} tool calls. A plain call runs alone; to run independent calls at once, write rs = gather([studio.get_script_source.defer(instancePath=p) for p in paths]): up to 16 run in parallel, results come back in order, failed ones as error values. sleep(seconds) waits, for example during a playtest. `
         + 'AVAILABLE BUILTINS: print, len, range, enumerate, zip, sorted, reversed, min, max, '
-        + 'int, float, str, bool, list, dict, tuple, set, hasattr, getattr, type, chr, ord, any, all, hash, repr, fail, sleep. '
+        + 'int, float, str, bool, list, dict, tuple, set, hasattr, getattr, type, chr, ord, any, all, hash, repr, fail, sleep, gather. '
         + 'MODULES: json (json.decode(s), json.encode(v)), math (math.floor, math.sqrt and the like). '
         + 'If the code fails, fix it and run again. Before rerunning code that already called tools, check what those calls changed so you do not repeat a write.',
       inputSchema: fromJsonSchema<{ code: string }>({

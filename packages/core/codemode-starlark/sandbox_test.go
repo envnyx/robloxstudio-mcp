@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func run(t *testing.T, code string, limits Limits, call toolCaller) ExecutionResult {
@@ -73,6 +75,54 @@ func TestNoHostAccess(t *testing.T) {
 func TestMemoryLimit(t *testing.T) {
 	r := run(t, "x = \"a\" * 1000\nl = []\nfor i in range(100000):\n  l.append(x + str(i))", Limits{MaxMemoryBytes: 1 << 20}, nil)
 	if r.Errors == nil || !strings.Contains(r.Errors.Message, "limit") {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestGatherRunsDeferredCallsConcurrentlyInOrder(t *testing.T) {
+	var mu sync.Mutex
+	inFlight, maxInFlight := 0, 0
+	call := func(_ context.Context, _, tool string, args map[string]interface{}, log func(string)) (interface{}, error) {
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		if tool == "fails" {
+			log("[TOOL] studio.fails returned an error: nope")
+			return toolErrorValue{message: "nope"}, nil
+		}
+		return args["i"], nil
+	}
+	code := "calls = [studio.echo.defer(i=i) for i in range(40)]\ncalls.append(studio.fails.defer())\nrs = gather(calls)\nresult = [len(rs), rs[0], rs[39], rs[40].error]"
+	r := run(t, code, Limits{MaxToolCalls: 64}, call)
+	if r.Errors != nil {
+		t.Fatal(r.Errors.Message)
+	}
+	if got := mustJSON(r.Result); got != `[41,0,39,"nope"]` {
+		t.Fatalf("got %s", got)
+	}
+	if maxInFlight != MaxParallelCalls || r.FailedToolCalls != 1 || len(r.Logs) != 1 {
+		t.Fatalf("maxInFlight %d failed %d logs %v", maxInFlight, r.FailedToolCalls, r.Logs)
+	}
+}
+
+func TestGatherCountsTowardTheToolCallLimit(t *testing.T) {
+	r := run(t, "gather([studio.echo.defer() for i in range(5)])", Limits{MaxToolCalls: 4}, nil)
+	if r.Errors == nil || !strings.Contains(r.Errors.Message, "tool call limit") {
+		t.Fatalf("%+v", r)
+	}
+	r = run(t, "gather([1])", Limits{}, nil)
+	if r.Errors == nil || !strings.Contains(r.Errors.Message, "studio.<tool>.defer") {
+		t.Fatalf("%+v", r)
+	}
+	r = run(t, "d = studio.echo.defer(x=1)\nresult = [type(studio.echo), type(d)]", Limits{}, nil)
+	if mustJSON(r.Result) != `["tool","deferred_call"]` {
 		t.Fatalf("%+v", r)
 	}
 }
