@@ -104,10 +104,20 @@ describe('capture_screenshot sequences', () => {
   });
 
   test('reports which frame failed', async () => {
-    let calls = 0;
-    const { tools } = setup(() => (++calls === 2 ? { success: false, error: 'viewport is gone' } : frameReply()));
-    const body = parse(await tools.captureScreenshot('instance:solo', 'png', undefined, { frames: 3, interval_ms: 0 }));
-    expect(body.error).toContain('frame 2 of 3');
+    // A failed Studio frame falls back to host window capture. On macOS that
+    // first compiles the Swift helper with xcrun swiftc, which can outlast the
+    // test timeout on a cold CI runner, so keep this test off the host OS.
+    const previous = process.env.ROBLOX_STUDIO_HOST_CAPTURE;
+    process.env.ROBLOX_STUDIO_HOST_CAPTURE = '0';
+    try {
+      let calls = 0;
+      const { tools } = setup(() => (++calls === 2 ? { success: false, error: 'viewport is gone' } : frameReply()));
+      const body = parse(await tools.captureScreenshot('instance:solo', 'png', undefined, { frames: 3, interval_ms: 0 }));
+      expect(body.error).toContain('frame 2 of 3');
+    } finally {
+      if (previous === undefined) delete process.env.ROBLOX_STUDIO_HOST_CAPTURE;
+      else process.env.ROBLOX_STUDIO_HOST_CAPTURE = previous;
+    }
   });
 
   test.each([
