@@ -64,7 +64,7 @@ export const CODE_MODE_DEFAULT_LIMITS: Required<CodeModeLimits> = {
   max_steps: 1_000_000,
   max_memory_bytes: 64 << 20,
   max_log_bytes: 64 << 10,
-  max_tool_calls: 64,
+  max_tool_calls: 250,
   max_value_bytes: 1 << 20,
   max_nesting_depth: 64,
 };

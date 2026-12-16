@@ -40,7 +40,7 @@ const (
 	DefaultMaxSteps        = 1_000_000
 	DefaultMaxMemoryBytes  = 64 << 20
 	DefaultMaxLogBytes     = 64 << 10
-	DefaultMaxToolCalls    = 64
+	DefaultMaxToolCalls    = 250
 	DefaultMaxValueBytes   = 1 << 20
 	DefaultMaxNestingDepth = 64
 	MaxNestingDepthCeiling = 1000

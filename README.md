@@ -205,10 +205,10 @@ The code runs in Bifrost's Starlark sandbox
 A script reaches only `studio`, `print`, `sleep`, `json` and `math`: no Node APIs,
 files, network or environment variables, so it cannot read your Open Cloud API key.
 Bifrost's per-run limits apply: 64 KiB of source, 1,000,000 steps, 64 MiB of
-memory, 64 KiB of output, 64 tool calls (each call in a `gather` counts), 1 MiB per value or tool result, and
+memory, 64 KiB of output, 250 tool calls (each call in a `gather` counts), 1 MiB per value or tool result, and
 nesting depth 64. Change them with `ROBLOX_MCP_CODE_MODE_LIMITS`, a JSON object
 with Bifrost's `code_mode_limits` keys, for example
-`ROBLOX_MCP_CODE_MODE_LIMITS='{"max_tool_calls":200}'`. A run may last 5 minutes in
+`ROBLOX_MCP_CODE_MODE_LIMITS='{"max_tool_calls":500}'`. A run may last 5 minutes in
 total; when it ends, calls still running are cancelled where the tool supports it
 (`grep_scripts`, the `eval_*_runtime` waits, playtest control, `get_runtime_logs`,
 `get_request_status`, `import_rbxm`); other calls, such as script writes, finish,
