@@ -57,3 +57,10 @@ export type {
 } from './opencloud-client.js';
 export { createPluginInstaller } from './plugin-installer.js';
 export type { PluginInstallOptions } from './plugin-installer.js';
+// The Claude API session loads the Anthropic SDK, so the MCP server only loads it on demand.
+export async function runClaudeCli(argv: readonly string[], config: import('./server.js').ServerConfig): Promise<number> {
+  const cli = await import('./claude-api/cli.js');
+  return cli.runClaudeCli(argv, config);
+}
+export type { ClaudeSessionOptions, ClaudeSessionEvents, ClaudeTurnSummary, ClaudeEffort } from './claude-api/session.js';
+export type { ClaudeCallMode, ClaudeToolSearch, ClaudeToolSet } from './claude-api/tools.js';

@@ -9,6 +9,7 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.21.0",
     "fzstd": "^0.1.1",
     "saxes": "^6.0.0"
   },

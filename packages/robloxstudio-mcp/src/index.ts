@@ -1,4 +1,4 @@
-import { RobloxStudioMCPServer, getAllTools } from '@chrrxs/robloxstudio-mcp-core';
+import { RobloxStudioMCPServer, getAllTools, runClaudeCli } from '@chrrxs/robloxstudio-mcp-core';
 import { createRequire } from 'module';
 import { installBundledPlugin, installPlugin } from './install-plugin.js';
 
@@ -33,18 +33,26 @@ if (installBundledOnly || installWithFallback) {
   const require = createRequire(import.meta.url);
   const { version: VERSION } = require('../package.json');
 
-  const server = new RobloxStudioMCPServer({
+  const config = {
     name: 'robloxstudio-mcp',
     version: VERSION,
     tools: getAllTools(),
     installStudioPlugin: autoInstallPlugin
       ? () => installBundledPlugin({
         sourcePath: flagValue('--plugin-path'),
-        log: (message) => console.error(`[install-plugin] ${message}`),
-        warn: (message) => console.error(message),
+        log: (message: string) => console.error(`[install-plugin] ${message}`),
+        warn: (message: string) => console.error(message),
       })
       : undefined,
-  });
+  };
+
+  if (process.argv[2] === 'claude') {
+    // A Claude API session (Anthropic models, tool search and programmatic tool
+    // calling) in this terminal instead of the stdio MCP server.
+    process.exit(await runClaudeCli(process.argv.slice(3), config));
+  }
+
+  const server = new RobloxStudioMCPServer(config);
 
   server.run().catch((error) => {
     console.error('Server failed to start:', error);
