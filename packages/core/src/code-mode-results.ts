@@ -1,8 +1,9 @@
-// Result shapes that `studio.<tool>()` resolves to in Code Mode, for the
-// script, upload, Creator Store search and testing tools. `search` renders them into
-// the TypeScript signatures it returns, so the model can read result fields
-// without guessing. They are hints only: nothing validates a result against
-// them, and a failed call throws instead of resolving.
+// Result shapes that `studio.<tool>(...)` returns in Code Mode, for the
+// script, upload, Creator Store search and testing tools. `getToolDocs` renders
+// them into the Returns section of a tool's documentation, so the model can read
+// result fields without guessing. They are hints only: nothing validates a result
+// against them, and a failed call returns an error value (hasattr(r, "error"))
+// instead.
 //
 // Sources: studio-plugin/src/modules/handlers/ScriptHandlers.ts,
 // studio-plugin/src/modules/ScriptSearch.ts and ScriptReplace.ts, and the
@@ -76,7 +77,7 @@ const creatorStoreAsset = obj({
 }, []);
 
 // A Luau value as Studio returns it: tables as JSON text, anything else through tostring.
-const luauValue = (what: string): Schema => str(`${what}. Tables come back as JSON text (JSON.parse it), other values as tostring text`);
+const luauValue = (what: string): Schema => str(`${what}. Tables come back as JSON text (json.decode it), other values as tostring text`);
 
 const printOutput = list(str('One print or warn line; warn lines start with "[warn] "'));
 
