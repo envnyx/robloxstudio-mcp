@@ -218,6 +218,54 @@ and cancelling never undoes changes already made. Set
 Studio and Roblox as usual, so code mode is off by default and meant for agents
 you already trust with `execute_luau`.
 
+## Claude API session (Anthropic models only)
+
+`robloxstudio-mcp claude` talks to Claude through the Anthropic Messages API
+directly, instead of through an MCP client, so it can use two API features that
+an MCP server cannot switch on by itself:
+
+- [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool):
+  every Studio tool is sent with `defer_loading`, and Claude searches for the
+  ones it needs. Five tools stay loaded (`get_script_source`, `edit_script_lines`,
+  `grep_scripts`, `search_assets`, `execute_luau`), so the definitions Claude
+  sees up front drop from 62,702 to 6,242 characters.
+- [Programmatic tool calling](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling):
+  Studio tools become async Python functions in Claude's code execution
+  container. One script can call many tools (`asyncio.gather` runs up to 16 at
+  once in Studio) and only what it prints reaches Claude's context. Each tool's
+  description includes the shape of its JSON result. Tools that return images
+  (`capture_screenshot`, `capture_video`, `capture_device_matrix`,
+  `get_asset_thumbnail`) are called directly, because results passed to code
+  must be text.
+
+```bash
+ant auth login            # once; or set ANTHROPIC_API_KEY
+npx -y @envnyx/robloxstudio-mcp@latest claude --auto-install-plugin
+npx -y @envnyx/robloxstudio-mcp@latest claude "list the scripts that use DataStoreService"
+```
+
+Without a prompt it opens a chat in the terminal (`/clear` starts over, `/exit`
+quits, Ctrl+C cancels a running turn). It runs the Studio bridge itself, like
+the MCP server, and logs the bridge to `robloxstudio-mcp-claude.log` in the
+temp folder (`--verbose` shows it in the terminal instead). Options:
+`--model` (default `claude-opus-5-5`), `--effort` (default `high`),
+`--calls auto|code|off` (default `auto`: Claude may call a tool directly or from
+code; `code` forces scripts; `off` turns code execution off),
+`--tool-search bm25|regex|off`, `--always-load <tools>` and `--no-fallback`
+(server-side refusal fallbacks are on by default). After each turn it prints the
+requests, tokens (cached and not) and Studio calls it used.
+
+Usage is billed to the Anthropic API account you signed in with, not to a
+Claude plan, and code execution is billed as described in Anthropic's
+[code execution pricing](https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#usage-and-pricing).
+A call made from code that takes longer than about 4 minutes (for example a
+long playtest step) gets a timeout error in the script; call such tools directly.
+
+Claude Code already defers MCP tools and finds them with tool search by default
+([docs](https://code.claude.com/docs/en/mcp#configure-tool-search)), so the
+regular MCP setup above gets tool search without this command; programmatic tool
+calling is what needs it.
+
 ## Inspector edition
 
 Read-only access to the DataModel.

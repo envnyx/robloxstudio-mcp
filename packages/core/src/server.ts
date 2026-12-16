@@ -8,6 +8,7 @@ import { BridgeService } from './bridge-service.js';
 import { ProxyBridgeService } from './proxy-bridge-service.js';
 import type { ToolDefinition } from './tools/definitions.js';
 import { createToolServer } from './mcp-runtime.js';
+import type { ToolInvocationContext } from './mcp-runtime.js';
 import { BoundedStdioTransport } from './stdio-transport.js';
 
 export interface ServerConfig {
@@ -27,6 +28,12 @@ export class RobloxStudioMCPServer {
   private bridge: BridgeService;
   private allowedToolNames: Set<string>;
   private config: ServerConfig;
+  private bridgeMode: 'primary' | 'proxy' = 'primary';
+  private httpHandle: http.Server | undefined;
+  private primaryApp: RobloxStudioHttpApp | undefined;
+  private promotionInterval: ReturnType<typeof setInterval> | undefined;
+  private activityInterval: ReturnType<typeof setInterval> | undefined;
+  private cleanupInterval: ReturnType<typeof setInterval> | undefined;
 
   constructor(config: ServerConfig) {
     this.config = config;
@@ -36,7 +43,30 @@ export class RobloxStudioMCPServer {
     this.tools = new RobloxStudioTools(this.bridge);
   }
 
-  async run() {
+  /** The tools of the bridge that currently serves Studio (it changes on promotion from proxy). */
+  getTools(): RobloxStudioTools {
+    return this.tools;
+  }
+
+  /** Runs one Studio tool by name, the same way the MCP front ends do. */
+  async invokeTool(name: string, args: Record<string, unknown>, context: ToolInvocationContext): Promise<unknown> {
+    if (!this.allowedToolNames.has(name)) throw new Error(`Unknown tool: ${name}`);
+    const handler = TOOL_HANDLERS[name];
+    if (!handler) throw new Error(`Unknown tool: ${name}`);
+    return handler(this.tools, args, context);
+  }
+
+  /** Whether a Studio plugin is connected to this process (undefined in proxy mode). */
+  isPluginConnected(): boolean | undefined {
+    return this.bridgeMode === 'primary' && this.primaryApp ? this.primaryApp.isPluginConnected() : undefined;
+  }
+
+  /**
+   * Starts the Studio side only: the HTTP/WebSocket bridge the plugin connects to
+   * (or proxy mode when another session owns the port). run() adds the stdio MCP
+   * front end; other front ends (the Claude API session) call this directly.
+   */
+  async startBridge(): Promise<void> {
     const basePort = process.env.ROBLOX_STUDIO_PORT ? parseInt(process.env.ROBLOX_STUDIO_PORT) : 58741;
     // Bind loopback-only by default. Exposing the bridge on other interfaces
     // (e.g. 0.0.0.0) is an explicit opt-in via ROBLOX_STUDIO_HOST.
@@ -67,11 +97,7 @@ export class RobloxStudioMCPServer {
       console.error(`Auth token loaded from ${auth.filePath} (HTTP clients must send X-MCP-Auth or Authorization: Bearer)`);
     }
 
-    let bridgeMode: 'primary' | 'proxy' = 'primary';
-    let httpHandle: http.Server | undefined;
-    let primaryApp: RobloxStudioHttpApp | undefined;
     let boundPort = 0;
-    let promotionInterval: ReturnType<typeof setInterval> | undefined;
 
     // Try to bind as primary on basePort only — secondary sessions must NOT
     // claim a different "primary" port, because Studio connects its delivery
@@ -88,14 +114,14 @@ export class RobloxStudioMCPServer {
         basePort,
         1,
       );
-      httpHandle = result.server;
+      this.httpHandle = result.server;
       boundPort = result.port;
-      primaryApp = result.app;
+      this.primaryApp = result.app;
       console.error(`HTTP server listening on ${host}:${boundPort} for Studio plugin (primary mode)`);
       console.error(`Streamable HTTP MCP endpoint: http://localhost:${boundPort}/mcp`);
       await this.installStudioPlugin();
     } catch (error) {
-      await primaryApp?.cleanup().catch(() => {});
+      await this.primaryApp?.cleanup().catch(() => {});
       if (process.env.ROBLOX_STUDIO_REQUIRE_PRIMARY === '1') {
         console.error(
           `Port ${basePort} is unavailable and ROBLOX_STUDIO_REQUIRE_PRIMARY=1; refusing proxy mode`,
@@ -104,8 +130,8 @@ export class RobloxStudioMCPServer {
       }
       // basePort taken — another MCP subprocess owns the plugin connection.
       // Fall back to proxy mode and forward all bridge calls through it.
-      bridgeMode = 'proxy';
-      primaryApp = undefined;
+      this.bridgeMode = 'proxy';
+      this.primaryApp = undefined;
       const proxyBridge = new ProxyBridgeService(`http://localhost:${basePort}`, auth.token);
       await proxyBridge.waitForInitialRefresh();
       this.bridge = proxyBridge;
@@ -133,7 +159,7 @@ export class RobloxStudioMCPServer {
       // timeout).
       const promotionIntervalMs = parseInt(process.env.ROBLOX_STUDIO_PROXY_PROMOTION_INTERVAL_MS || '5000');
       let promoting = false;
-      promotionInterval = setInterval(async () => {
+      this.promotionInterval = setInterval(async () => {
         if (promoting) return;
         promoting = true;
         let promoted = false;
@@ -160,13 +186,13 @@ export class RobloxStudioMCPServer {
           if (oldBridge instanceof ProxyBridgeService) {
             oldBridge.stop();
           }
-          httpHandle = result.server;
+          this.httpHandle = result.server;
           boundPort = result.port;
-          primaryApp = result.app;
-          bridgeMode = 'primary';
-          primaryApp.setMCPServerActive(true);
+          this.primaryApp = result.app;
+          this.bridgeMode = 'primary';
+          this.primaryApp.setMCPServerActive(true);
           console.error(`Promoted from proxy to primary on port ${boundPort}`);
-          if (promotionInterval) clearInterval(promotionInterval);
+          if (this.promotionInterval) clearInterval(this.promotionInterval);
           promoted = true;
           await oldTools.dispose();
         } catch {
@@ -181,6 +207,65 @@ export class RobloxStudioMCPServer {
       }, promotionIntervalMs);
     }
 
+  }
+
+  /**
+   * Marks a front end as active (the plugin shows this) and starts the periodic
+   * connection status log and request cleanup. Call once, after startBridge().
+   */
+  markFrontEndActive(): void {
+    if (this.primaryApp) {
+      this.primaryApp.setMCPServerActive(true);
+    }
+
+    console.error(this.bridgeMode === 'primary'
+      ? 'MCP server marked as active (primary mode)'
+      : 'MCP server active in proxy mode - forwarding requests to primary');
+
+    console.error('Waiting for Studio plugin to connect...');
+
+    this.activityInterval = setInterval(() => {
+      if (this.primaryApp) this.primaryApp.trackMCPActivity();
+
+      if (this.bridgeMode === 'primary' && this.primaryApp) {
+        const pluginConnected = this.primaryApp.isPluginConnected();
+        const mcpActive = this.primaryApp.isMCPServerActive();
+
+        if (pluginConnected && mcpActive) {
+          // All good
+        } else if (pluginConnected && !mcpActive) {
+          console.error('Studio plugin connected, but MCP server inactive');
+        } else if (!pluginConnected && mcpActive) {
+          console.error('MCP server active, waiting for Studio plugin...');
+        } else {
+          console.error('Waiting for connections...');
+        }
+      }
+    }, 5000);
+
+    this.cleanupInterval = setInterval(() => {
+      this.bridge.cleanupOldRequests();
+      this.bridge.cleanupStalePeers();
+    }, 5000);
+  }
+
+  /** Stops the bridge started by startBridge(); does not exit the process. */
+  async stopBridge(): Promise<void> {
+    if (this.activityInterval) clearInterval(this.activityInterval);
+    if (this.cleanupInterval) clearInterval(this.cleanupInterval);
+    if (this.promotionInterval) clearInterval(this.promotionInterval);
+    this.primaryApp?.setMCPServerActive(false);
+    this.bridge.clearAllPendingRequests();
+    if (this.bridge instanceof ProxyBridgeService) {
+      this.bridge.stop();
+    }
+    await this.primaryApp?.cleanup().catch(() => {});
+    if (this.httpHandle) this.httpHandle.close();
+    await this.tools.dispose();
+  }
+
+  async run() {
+    await this.startBridge();
 
     // The v2 entry negotiates 2026-07-28 while retaining one factory-backed
     // compatibility path for 2025 clients.
@@ -203,53 +288,21 @@ export class RobloxStudioMCPServer {
     );
     console.error(`${this.config.name} v${this.config.version} running on stdio`);
 
-    if (primaryApp) {
-      primaryApp.setMCPServerActive(true);
-    }
-
-    console.error(bridgeMode === 'primary'
-      ? 'MCP server marked as active (primary mode)'
-      : 'MCP server active in proxy mode - forwarding requests to primary');
-
-    console.error('Waiting for Studio plugin to connect...');
-
-    const activityInterval = setInterval(() => {
-      if (primaryApp) primaryApp.trackMCPActivity();
-
-      if (bridgeMode === 'primary' && primaryApp) {
-        const pluginConnected = primaryApp.isPluginConnected();
-        const mcpActive = primaryApp.isMCPServerActive();
-
-        if (pluginConnected && mcpActive) {
-          // All good
-        } else if (pluginConnected && !mcpActive) {
-          console.error('Studio plugin connected, but MCP server inactive');
-        } else if (!pluginConnected && mcpActive) {
-          console.error('MCP server active, waiting for Studio plugin...');
-        } else {
-          console.error('Waiting for connections...');
-        }
-      }
-    }, 5000);
-
-    const cleanupInterval = setInterval(() => {
-      this.bridge.cleanupOldRequests();
-      this.bridge.cleanupStalePeers();
-    }, 5000);
+    this.markFrontEndActive();
 
     const shutdown = async () => {
       console.error('Shutting down MCP server...');
-      clearInterval(activityInterval);
-      clearInterval(cleanupInterval);
-      if (promotionInterval) clearInterval(promotionInterval);
-      primaryApp?.setMCPServerActive(false);
+      if (this.activityInterval) clearInterval(this.activityInterval);
+      if (this.cleanupInterval) clearInterval(this.cleanupInterval);
+      if (this.promotionInterval) clearInterval(this.promotionInterval);
+      this.primaryApp?.setMCPServerActive(false);
       this.bridge.clearAllPendingRequests();
       if (this.bridge instanceof ProxyBridgeService) {
         this.bridge.stop();
       }
       await stdioHandle.close().catch(() => {});
-      await primaryApp?.cleanup().catch(() => {});
-      if (httpHandle) httpHandle.close();
+      await this.primaryApp?.cleanup().catch(() => {});
+      if (this.httpHandle) this.httpHandle.close();
       await this.tools.dispose();
       process.exit(0);
     };
