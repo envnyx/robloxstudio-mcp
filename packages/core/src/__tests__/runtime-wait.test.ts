@@ -1,6 +1,6 @@
 import { BridgeService, RoutingFailure } from '../bridge-service.js';
 import { normalizeToolResult } from '../mcp-runtime.js';
-import { RobloxStudioTools, buildWaitProbe } from '../tools/index.js';
+import { RobloxStudioTools, buildWaitProbe, hasTopLevelReturn } from '../tools/index.js';
 import { StudioHttpClient } from '../tools/studio-client.js';
 import { StudioInstanceManager } from '../studio-instance-manager.js';
 
@@ -52,6 +52,30 @@ describe('buildWaitProbe', () => {
     const probe = buildWaitProbe('workspace:WaitForChild("Map")');
     expect(probe).toContain('local __mcp_ok, __mcp_value = coroutine.resume(__mcp_thread)');
     expect(probe).toContain('if coroutine.status(__mcp_thread) ~= "dead" then\n\ttask.cancel(__mcp_thread)\n\terror("wait_until must not yield');
+  });
+});
+
+describe('hasTopLevelReturn', () => {
+  test.each([
+    'local n = #workspace:GetChildren() return n > 3',
+    '-- wait for the map\nlocal map = workspace:FindFirstChild("Map")\nreturn map ~= nil',
+    '--[[ note ]] return workspace:GetAttribute("Ready")',
+    'if workspace:FindFirstChild("Map") then return true end return false',
+    'local f = function() return 1 end\nreturn f() == 1',
+    'for _, p in game.Players:GetPlayers() do if p.Team then return p end end\nreturn nil',
+  ])('finds a block in %j', (condition) => {
+    expect(hasTopLevelReturn(condition)).toBe(true);
+  });
+
+  test.each([
+    'workspace:GetAttribute("Ready")',
+    'workspace:GetAttribute("return") == 2 -- return early',
+    '(function() return workspace:GetAttribute("return") end)() == 2',
+    "workspace:GetAttribute('x') == [[return]] --[==[ return ]==]",
+    '`{workspace.Name} return` ~= ""',
+    'if x then return 1',
+  ])('keeps %j as an expression', (condition) => {
+    expect(hasTopLevelReturn(condition)).toBe(false);
   });
 });
 
@@ -122,16 +146,41 @@ describe('eval_*_runtime wait_until', () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  test('starts a block with a top-level return in block form, so Studio logs no compile error', async () => {
+    let blockPolls = 0;
+    const { tools, request } = setup((_endpoint, data) => firstLine(data.code).includes('return (')
+      ? loadFailure('user_code:2: Expected identifier when parsing expression, got \'local\'')
+      : { bridge: 'ok', ok: true, result: ++blockPolls < 2 ? 'F2' : 'T3', output: [] });
+    const condition = '-- wait for parts\nlocal n = #workspace:GetChildren()\nreturn n > 2';
+    const pending = tools.evalServerRuntime(undefined, 'instance:solo', undefined, { wait_until: condition, timeout_s: 5, poll_ms: 50 });
+    await jest.advanceTimersByTimeAsync(100);
+    expect(parse(await pending)).toMatchObject({ satisfied: true, value: '3', polls: 2 });
+    expect(request.mock.calls.map(([, data]) => firstLine((data as { code: string }).code)))
+      .toEqual(Array(2).fill('local __mcp_thread = coroutine.create(function() -- wait for parts'));
+  });
+
   test('switches to the block form once when only the block compiles, and keeps it', async () => {
     let blockPolls = 0;
     const { tools, request } = setup((_endpoint, data) => firstLine(data.code).includes('return (local')
       ? loadFailure('user_code:1: Expected identifier when parsing expression, got \'local\'')
       : { bridge: 'ok', ok: true, result: ++blockPolls < 2 ? 'F2' : 'T3', output: [] });
-    const pending = tools.evalServerRuntime(undefined, 'instance:solo', undefined, { wait_until: 'local n = #workspace:GetChildren() return n > 2', timeout_s: 5, poll_ms: 50 });
+    // The if-expression has no `end`, so the top-level return is not seen and
+    // the expression form runs first.
+    const pending = tools.evalServerRuntime(undefined, 'instance:solo', undefined, { wait_until: 'local n = if true then 3 else 0 return n > 2', timeout_s: 5, poll_ms: 50 });
     await jest.advanceTimersByTimeAsync(100);
     expect(parse(await pending)).toMatchObject({ satisfied: true, value: '3', polls: 3 });
     expect(request.mock.calls.map(([, data]) => firstLine((data as { code: string }).code).includes('return (local')))
       .toEqual([true, false, false]);
+  });
+
+  test('falls back to the expression form once when a guessed block does not load', async () => {
+    const { tools, request } = setup((_endpoint, data) => firstLine(data.code).includes('return (')
+      ? { bridge: 'ok', ok: true, result: 'Ttrue', output: [] }
+      : loadFailure('user_code:1: Expected \'end\''));
+    const pending = tools.evalServerRuntime(undefined, 'instance:solo', undefined, { wait_until: 'local x = 1 return x', timeout_s: 5, poll_ms: 50 });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(parse(await pending)).toMatchObject({ satisfied: true, polls: 2 });
+    expect(request).toHaveBeenCalledTimes(2);
   });
 
   test('keeps the expression form when it compiles, even if the text says return', async () => {
