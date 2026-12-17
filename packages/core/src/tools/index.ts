@@ -670,6 +670,69 @@ end
 return (if __mcp_value then "T" else "F") .. __mcp_shown`;
 }
 
+// Luau long bracket opener: [[, [=[, [==[ ...
+const LONG_BRACKET = /^\[(=*)\[/;
+
+// Words (identifiers and keywords) of Luau source, skipping comments, strings
+// and numbers. A rough lexer: it only needs to find keywords outside strings.
+function luauWords(source: string): string[] {
+  const words: string[] = [];
+  const n = source.length;
+  const skipLong = (from: number, level: string) => {
+    const close = `]${level}]`;
+    const end = source.indexOf(close, from);
+    return end < 0 ? n : end + close.length;
+  };
+  let i = 0;
+  while (i < n) {
+    const c = source[i];
+    if (c === '-' && source[i + 1] === '-') {
+      const long = LONG_BRACKET.exec(source.slice(i + 2));
+      if (long) {
+        i = skipLong(i + 2 + long[0].length, long[1]);
+      } else {
+        const end = source.indexOf('\n', i);
+        i = end < 0 ? n : end + 1;
+      }
+    } else if (c === '[' && LONG_BRACKET.test(source.slice(i))) {
+      const long = LONG_BRACKET.exec(source.slice(i))!;
+      i = skipLong(i + long[0].length, long[1]);
+    } else if (c === '"' || c === "'" || c === '`') {
+      i += 1;
+      while (i < n && source[i] !== c) i += source[i] === '\\' ? 2 : 1;
+      i += 1;
+    } else if (/[A-Za-z_]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /\w/.test(source[j])) j += 1;
+      words.push(source.slice(i, j));
+      i = j;
+    } else if (/\d/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[\w.]/.test(source[j])) j += 1;
+      i = j;
+    } else {
+      i += 1;
+    }
+  }
+  return words;
+}
+
+// True when the condition has a `return` outside every function body, which
+// an expression can never hold, so it can only load as a block. Starting such
+// a condition in block form avoids sending an expression probe that Studio
+// would fail to compile and log to Output. `if` counts as opening a block: an
+// if-expression has no `end`, which can only hide a later `return` and keep the
+// expression-first order, never the reverse.
+export function hasTopLevelReturn(condition: string): boolean {
+  let depth = 0;
+  for (const word of luauWords(condition)) {
+    if (word === 'function' || word === 'do' || word === 'if') depth += 1;
+    else if (word === 'end') depth = Math.max(0, depth - 1);
+    else if (word === 'return' && depth === 0) return true;
+  }
+  return false;
+}
+
 // The plugin's eval wrapper runs the payload under xpcall and always replies
 // with an output array, so a runtime error carries output. A payload that
 // failed to load (a compile error) is reported by the bridge without one.
@@ -2963,10 +3026,15 @@ export class RobloxStudioTools {
         }
         codeResult = { code_result: response.result, code_output: response.output };
       }
-      // The expression form runs first, so `return` inside a string, a comment, or
-      // a nested function stays part of the expression. Text that only loads as a
-      // block switches to the block form for the rest of the wait.
-      let form: WaitProbeForm = 'expression';
+      // A condition with a `return` outside any function body can only be a
+      // block, so it starts in block form. Anything else runs as an expression
+      // first, so `return` inside a string, a comment, or a nested function stays
+      // part of the expression. If the first form does not load, the other form
+      // is tried once (the block form only when the text says return) and kept
+      // for the rest of the wait.
+      const blockAllowed = /\breturn\b/.test(condition);
+      let form: WaitProbeForm = hasTopLevelReturn(condition) ? 'block' : 'expression';
+      let switchedForm = false;
       let probe = buildWaitProbe(condition, form);
       let polls = 0;
       let lastValue: string | undefined;
@@ -2987,8 +3055,9 @@ export class RobloxStudioTools {
               return finish({ ...codeResult, satisfied: false, polls, error: `The playtest stopped while waiting: ${lastError}` });
             }
             if (isWaitLoadFailure(response)) {
-              if (form === 'expression' && /\breturn\b/.test(condition)) {
-                form = 'block';
+              if (!switchedForm && (form === 'block' || blockAllowed)) {
+                form = form === 'block' ? 'expression' : 'block';
+                switchedForm = true;
                 probe = buildWaitProbe(condition, form);
                 continue;
               }
